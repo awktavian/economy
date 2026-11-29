@@ -150,7 +150,7 @@ theorem aiWinterMeanReverting_tendsto_floor
                      Real.exp (-decay * (t - t_winter)) := by
     filter_upwards [Filter.eventually_gt_atTop t_winter] with t ht
     unfold aiWinterMeanReverting
-    rw [if_neg (not_le.mpr ht)]
+    rw [ite_eq_right (not_le.mpr ht)]
   -- exp(-decay * (t - t_winter)) → 0 as t → ∞.
   have hlin : Filter.Tendsto (fun t : ℝ => -decay * (t - t_winter))
       Filter.atTop Filter.atBot := by
@@ -282,14 +282,14 @@ theorem sigmoidSaturation_midpoint (k L t₀ : ℝ) :
 theorem mythosPlateau_frozen {t_now T t : ℝ} (h : t_now < t) :
     mythosPlateau t_now T t = (2 : ℝ) ^ (t_now / T) := by
   unfold mythosPlateau
-  rw [if_neg (not_le.mpr h)]
+  rw [ite_eq_right (not_le.mpr h)]
 
 /-- THEOREM (plateau pre-freeze): before `t_now`, the Mythos trajectory
     coincides with `continuedExponential`. -/
 theorem mythosPlateau_preFreeze {t_now T t : ℝ} (h : t ≤ t_now) :
     mythosPlateau t_now T t = continuedExponential T t := by
   unfold mythosPlateau continuedExponential
-  rw [if_pos h]
+  rw [ite_eq_left h]
 
 /-! ### Comparison theorems — the dominance lattice. -/
 
@@ -311,7 +311,7 @@ theorem continued_dominates_plateau
     mythosPlateau t_now T t ≤ continuedExponential T t := by
   by_cases ht : t ≤ t_now
   · rw [mythosPlateau_preFreeze ht]
-  · push_neg at ht
+  · push Not at ht
     exact le_of_lt (continued_dominates_plateau_strict hT ht)
 
 /-- THEOREM (hyperExp dominates continued for t > T with β > 1):
@@ -448,7 +448,7 @@ theorem aiWinter_tendsto_zero
       = (2 : ℝ) ^ (t_winter / T) * Real.exp (-decay * (t - t_winter)) := by
     filter_upwards [Filter.eventually_gt_atTop t_winter] with t ht
     unfold aiWinter
-    rw [if_neg (not_le.mpr ht)]
+    rw [ite_eq_right (not_le.mpr ht)]
   -- The RHS tends to 0.
   have h1 : Filter.Tendsto (fun t : ℝ => -decay * (t - t_winter))
       Filter.atTop Filter.atBot := by
@@ -632,7 +632,7 @@ theorem mythos_plateau_corollary
     have h1 : mythosPlateau t_now T t = (2 : ℝ) ^ (t_now / T) :=
       mythosPlateau_frozen hlt
     have h2 : mythosPlateau t_now T t_now = (2 : ℝ) ^ (t_now / T) := by
-      unfold mythosPlateau; rw [if_pos (le_refl _)]
+      unfold mythosPlateau; rw [ite_eq_left (le_refl _)]
     rw [h1, h2]
 
 /-- THEOREM (AI winter corollary — displacement does NOT unwind):
@@ -651,7 +651,7 @@ theorem winter_displacement_does_not_unwind
     0 < trajectoryGA (aiWinter T t_winter decay) H₀ Hmax cost t_winter := by
   unfold trajectoryGA
   have hIeq : aiWinter T t_winter decay t_winter = (2 : ℝ) ^ (t_winter / T) := by
-    unfold aiWinter; rw [if_pos (le_refl _)]
+    unfold aiWinter; rw [ite_eq_left (le_refl _)]
   rw [hIeq]
   -- We need 0 < exposureFromHorizon(taskHorizon(2^(t_winter/T), H₀), Hmax) * cost
   -- The capability level 2^(t_w/T) > 1, so the horizon is > H₀ > 0, so the

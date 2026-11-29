@@ -117,7 +117,7 @@ theorem horizon_bound_years_baseline_lt :
     norm_num
   -- a^7 < b^7 with a,b ≥ 0 implies a < b (strict monotonicity of x ↦ x^7 on ≥0).
   by_contra hge
-  push_neg at hge
+  push Not at hge
   have h11_nn : (0 : ℝ) ≤ 11 := by norm_num
   have hmono : (11 : ℝ) ^ (7 : ℕ) ≤ ((2 : ℝ) ^ ((24 : ℝ) / 7)) ^ (7 : ℕ) :=
     pow_le_pow_left₀ h11_nn hge 7
@@ -164,7 +164,7 @@ theorem paretoCDF_mem_unit {α H_min : ℝ} (hα : 0 < α) (hHmin : 0 < H_min)
   unfold paretoCDF
   split_ifs with h
   · exact ⟨le_refl 0, by norm_num⟩
-  · push_neg at h
+  · push Not at h
     have hH : 0 < H := lt_trans hHmin h
     have hratio : 0 < H_min / H := div_pos hHmin hH
     have hratio_le : H_min / H ≤ 1 := by
@@ -188,7 +188,7 @@ theorem paretoCDF_strictMono_above_min {α H_min : ℝ} (hα : 0 < α) (hHmin : 
   unfold paretoCDF
   have hH'pos : 0 < H' := lt_trans hHmin (lt_trans hH hle)
   have hHpos : 0 < H := lt_trans hHmin hH
-  rw [if_neg (by push_neg; exact hH), if_neg (by push_neg; exact lt_trans hH hle)]
+  rw [ite_eq_right (by push Not; exact hH), ite_eq_right (by push Not; exact lt_trans hH hle)]
   -- Goal: 1 - (H_min/H)^α < 1 - (H_min/H')^α
   -- Equivalent: (H_min/H')^α < (H_min/H)^α
   have hr : H_min / H' < H_min / H := by
@@ -208,7 +208,7 @@ theorem paretoCDF_tendsto_one {α H_min : ℝ} (hα : 0 < α) (_hHmin : 0 < H_mi
       paretoCDF α H_min H = 1 - (H_min / H) ^ α := by
     filter_upwards [Filter.eventually_gt_atTop H_min] with H hH
     unfold paretoCDF
-    rw [if_neg (not_le.mpr hH)]
+    rw [ite_eq_right (not_le.mpr hH)]
   -- H_min / H → 0 as H → ∞.
   have hinv : Filter.Tendsto (fun H : ℝ => H_min / H) Filter.atTop (nhds 0) := by
     have : Filter.Tendsto (fun H : ℝ => H_min * H⁻¹) Filter.atTop (nhds (H_min * 0)) :=

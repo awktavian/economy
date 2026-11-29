@@ -292,7 +292,7 @@ theorem ces_capital_output_ceiling_lt {ρ α y1 y2 : ℝ}
     and raising to the (fixed, well-defined since the limit is positive)
     power `1/ρ` is continuous there (`Filter.Tendsto.rpow_const`). -/
 theorem ces_capital_output_ceiling_tendsto {ρ α y2 : ℝ}
-    (hρ : ρ < 0) (hα0 : 0 < α) (hα1 : α < 1) (hy2 : 0 < y2) :
+    (hρ : ρ < 0) (_hα0 : 0 < α) (hα1 : α < 1) (hy2 : 0 < y2) :
     Filter.Tendsto (fun y1 => cesAggregate ρ α y1 y2) Filter.atTop
       (nhds ((1 - α) ^ (1 / ρ) * y2)) := by
   have hρne : ρ ≠ 0 := hρ.ne
