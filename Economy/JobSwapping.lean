@@ -130,7 +130,7 @@ theorem jobSwap_cobbDouglas_floor (p : JobSwapParams) :
     tends to zero, regardless of how large `augK` is. This is the formal
     "no amount of AI or capital can substitute for the floor" claim. -/
 theorem jobSwap_cobbDouglas_zero_Lnon_limit (augK α : ℝ)
-    (hK : 0 < augK) (hα : 0 < α) (hα1 : α < 1) :
+    (_hK : 0 < augK) (_hα : 0 < α) (hα1 : α < 1) :
     Filter.Tendsto (fun L : ℝ => augK ^ α * L ^ (1 - α))
       (nhdsWithin 0 (Set.Ioi 0)) (nhds 0) := by
   -- L^(1-α) → 0 as L → 0⁺ since (1-α) > 0
