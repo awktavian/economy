@@ -138,23 +138,51 @@ class PillarTests(unittest.TestCase):
         self.assertGreaterEqual(port["kelly_fraction"], 0.0)
         self.assertLess(port["kelly_fraction"], port["fraction_upper_bound_bankruptcy"])
 
+    def test_kelly_bernoulli_no_edge_is_zero_fraction_with_zero_kkt_residual(self):
+        # At the active lower boundary f* = 0 with g'(0) <= 0, the KKT
+        # optimality condition is satisfied with zero violation.
+        rng = E.SplitMix64(13)
+        bern = E.kelly_bernoulli(rng, win_prob=0.4, odds=1.0, competitors=500)
+        self.assertEqual(bern.fraction, 0.0)
+        self.assertEqual(bern.kkt_residual, 0.0)
+        self.assertEqual(bern.dominance_violations, 0)
+
     def test_kelly_portfolio_no_edge_is_zero_fraction(self):
         # If the risky asset has no positive expected excess over the risk-free
-        # rate, the log-optimal allocation is to hold none of it.
+        # rate, the log-optimal allocation is to hold none of it, and the active
+        # lower-boundary KKT condition g'(0) <= 0 holds with zero violation.
         rng = E.SplitMix64(11)
         port = E.kelly_portfolio(
             rng, risk_free=1.10, up=1.20, down=0.80, prob_up=0.5, competitors=500)
         self.assertEqual(port.fraction, 0.0)
+        self.assertEqual(port.kkt_residual, 0.0)
+        self.assertEqual(port.dominance_violations, 0)
 
     def test_fractional_kelly_trades_growth_for_variance(self):
         hint = self.receipt["reactor_optimization_hint"]
         ray = hint["fractional_ray"]
-        self.assertTrue(ray)
+        # The full declared ray (including full Kelly lambda = 1.0) is emitted.
+        self.assertEqual([pt["lambda"] for pt in ray], [0.25, 0.5, 0.75, 1.0])
         # Half-Kelly reduces log-return variance below the full-fraction level.
         self.assertGreater(hint["variance_reduction_factor_at_half_kelly"], 1.0)
         # Growth along the ray increases toward the optimum (lambda <= 1).
         growths = [pt["growth_per_period"] for pt in ray]
         self.assertLessEqual(growths[0], growths[-1] + 1e-12)
+        # growth_sacrifice_at_recommended is g_opt - g(f_rec), not g(f_rec).
+        rec_pts = [pt for pt in ray if pt["lambda"] == hint["recommended_lambda"]]
+        self.assertEqual(len(rec_pts), 1)
+        expected_sacrifice = hint["growth_optimal_per_period"] - rec_pts[0]["growth_per_period"]
+        self.assertAlmostEqual(
+            hint["growth_sacrifice_at_recommended"], expected_sacrifice, delta=1e-12)
+        self.assertGreaterEqual(hint["growth_sacrifice_at_recommended"], 0.0)
+        self.assertLess(hint["growth_sacrifice_at_recommended"],
+                        rec_pts[0]["growth_per_period"])
+
+    def test_fractional_kelly_no_edge_is_json_finite(self):
+        hint = E.fractional_kelly_tradeoff(win_prob=0.4, odds=1.0)
+        self.assertEqual([pt["lambda"] for pt in hint.points], [0.25, 0.5, 0.75, 1.0])
+        self.assertEqual(hint.growth_sacrifice_at_recommended, 0.0)
+        json.dumps(hint.as_dict(), allow_nan=False)
 
 
 class SchemaEnvelopeTests(unittest.TestCase):

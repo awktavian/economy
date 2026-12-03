@@ -14,8 +14,8 @@
     (4) hyperExp        — recursive self-improvement / fast takeoff (β > 1)
     (5) winter          — capability climbs, then exponentially decays
 
-  Each shape induces a GDP trajectory via Forecast.gdpTrajectory
-  composition with intelligenceLevel. The dominance lattice between
+  Each shape induces a log-GDP trajectory via `trajectoryLogGDP`
+  (lifting `Forecast.lean`'s `Scenario.logGDPDeviation` to any trajectory). The dominance lattice between
   trajectories lifts to a dominance lattice on log-GDP deviation: if
   trajectory T₁ weakly dominates T₂ pointwise on [0,t], the induced GDP
   deviation satisfies the same inequality (composition theorem).
@@ -533,7 +533,7 @@ end Trajectory
 
 /-! ### Composition with the macro forecast.
 
-`trajectoryGDP` is the scenario-agnostic log-GDP deviation built from a
+`trajectoryLogGDP` is the scenario-agnostic log-GDP deviation built from a
 raw intelligence trajectory `I : ℝ → ℝ`. It plays the role of
 `Scenario.logGDPDeviation` but accepts ANY trajectory shape instead of
 committing to a fixed doubling time.

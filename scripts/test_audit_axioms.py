@@ -759,6 +759,39 @@ class GuideContract(Fixture):
         v = self.guide(GUIDE.replace("- `Bar` —", "- `Baz` —"))
         self.assertEqual(len(self.only(v, "Economy/Baz.lean")), 1, v)
 
+    def test_dead_spine_theorem_is_reported_from_table_and_bullet(self):
+        # A real module citing a typoed or private declaration name must fail
+        # (caught `sigmoidToRho_pos_iff` vs `sigmaToRho_pos_iff` in CLAUDE.md).
+        valid = (
+            GUIDE
+            .replace("| `Foo` | headline results |",
+                     "| `Foo` | headline results | `headline_result` |")
+            .replace("- `Bar` — second results.",
+                     "- `Bar` — `(a + b)` nest. Keystone: `second_result`.")
+        )
+        self.assertEqual(self.guide(valid), [])
+        bad_row = GUIDE.replace(
+            "| `Foo` | headline results |",
+            "| `Foo` | headline results | `headline_result`, `no_such_thm` |",
+        )
+        hits = self.only(self.guide(bad_row), "no_such_thm")
+        self.assertEqual(len(hits), 1, hits)
+        self.assertIn("Economy/Foo.lean", hits[0])
+        bad_bullet = GUIDE.replace(
+            "- `Bar` — second results.",
+            "- `Bar` — second results. Keystone: `missing_keystone`.",
+        )
+        hits = self.only(self.guide(bad_bullet), "missing_keystone")
+        self.assertEqual(len(hits), 1, hits)
+        self.assertIn("Economy/Bar.lean", hits[0])
+        # A private lemma is not part of the public spine API.
+        priv_row = GUIDE.replace(
+            "| `Foo` | headline results |",
+            "| `Foo` | headline results | `helper` |",
+        )
+        hits = self.only(self.guide(priv_row), "helper")
+        self.assertEqual(len(hits), 1, hits)
+
     def test_gate_rule_citation_must_still_be_a_numbered_rule(self):
         self.assertEqual(self.guide(GUIDE, gate_source="banned (hard rule 2)"), [])
         v = self.guide(GUIDE, gate_source="banned (hard rule 7) and (hard rule 2)")

@@ -6,7 +6,7 @@
   (2025), Anthropic Economic Index (2026), and Acemoglu (2024) are recorded
   here as named constants with NUMERICAL OBSERVATION labels. No theorem claims
   these numbers are derived from first principles; they are inputs to the
-  conditional bounds proved in `Economy.BoundsV2`.
+  conditional bounds proved in `Economy.Bounds`.
 
   SOURCES:
   * Brynjolfsson, Chandar, Chen (2025), "Canaries in the Coal Mine", Stanford

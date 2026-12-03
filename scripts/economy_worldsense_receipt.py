@@ -1016,9 +1016,10 @@ def kelly_bernoulli(rng: SplitMix64, *, win_prob: float, odds: float,
     f_star = _clamp_domain(closed, 0.0, 1.0 - 1e-9)
     g_prime_star = g_prime(f_star) if f_star < 1.0 - 1e-9 else -math.inf
     # At the lower boundary (unfavourable game) the KKT condition is an
-    # inequality g'(0) <= 0; report the residual against the active constraint.
+    # inequality g'(0) <= 0; the KKT violation is max(g'(0), 0), which is 0
+    # whenever the boundary optimum f* = 0 holds.
     if closed <= 0.0:
-        kkt_residual = abs(min(g_prime(0.0), 0.0))
+        kkt_residual = max(g_prime(0.0), 0.0)
     else:
         kkt_residual = abs(g_prime_star)
 
@@ -1117,7 +1118,7 @@ def kelly_portfolio(rng: SplitMix64, *, risk_free: float, up: float, down: float
     hi = fmax - 1e-9
     if g_prime(0.0) <= 0.0:
         f_star = 0.0
-        kkt = abs(min(g_prime(0.0), 0.0))
+        kkt = max(g_prime(0.0), 0.0)
     elif g_prime(hi) >= 0.0:
         f_star = hi
         kkt = 0.0
@@ -1165,6 +1166,7 @@ class FractionalKellyHint:
     points: tuple[dict[str, float], ...]
     recommended_fraction: float
     recommended_lambda: float
+    growth_sacrifice_at_recommended: float
     growth_sacrifice_at_half: float
     variance_reduction_factor_at_half: float
 
@@ -1173,6 +1175,7 @@ class FractionalKellyHint:
             "fractional_ray": list(self.points),
             "recommended_fraction": self.recommended_fraction,
             "recommended_lambda": self.recommended_lambda,
+            "growth_sacrifice_at_recommended": self.growth_sacrifice_at_recommended,
             "growth_sacrifice_at_half_kelly": self.growth_sacrifice_at_half,
             "variance_reduction_factor_at_half_kelly": self.variance_reduction_factor_at_half,
         }
@@ -1189,6 +1192,8 @@ def fractional_kelly_tradeoff(*, win_prob: float, odds: float,
     growth: the empirical half-Kelly rule's justification, measured rather than
     quoted.
     """
+    if not fractions:
+        raise NumericalEconomyError("fractional_kelly_empty_fractions")
     base = kelly_bernoulli(SplitMix64(1), win_prob=win_prob, odds=odds, competitors=0)
     f_full = base.fraction
 
@@ -1203,6 +1208,8 @@ def fractional_kelly_tradeoff(*, win_prob: float, odds: float,
     points: list[dict[str, float]] = []
     recommended_lambda = fractions[0]
     recommended_fraction = f_full * fractions[0]
+    recommended_growth: float | None = None
+    found_recommended = False
     for lam in fractions:
         f = f_full * lam
         mean, var = stats(f)
@@ -1211,20 +1218,24 @@ def fractional_kelly_tradeoff(*, win_prob: float, odds: float,
             "fraction": float(f),
             "growth_per_period": float(mean),
             "log_return_variance": float(var),
-            "growth_fraction_of_optimum": float(mean / g_full) if g_full > 0.0 else math.inf,
-            "variance_fraction_of_optimum": float(var / v_full) if v_full > 0.0 else math.inf,
+            "growth_fraction_of_optimum": float(mean / g_full) if g_full > 0.0 else 1.0,
+            "variance_fraction_of_optimum": float(var / v_full) if v_full > 0.0 else 1.0,
         })
-        if g_full > 0.0 and mean / g_full >= 0.8:
+        if not found_recommended and g_full > 0.0 and mean / g_full >= 0.8:
             recommended_lambda = lam
             recommended_fraction = f
-            break
+            recommended_growth = mean
+            found_recommended = True
+    if recommended_growth is None:
+        recommended_growth = points[0]["growth_per_period"]
     g_half, v_half = stats(f_full * 0.5)
     return FractionalKellyHint(
         points=tuple(points),
         recommended_fraction=float(recommended_fraction),
         recommended_lambda=float(recommended_lambda),
+        growth_sacrifice_at_recommended=float(g_full - recommended_growth),
         growth_sacrifice_at_half=float(g_full - g_half),
-        variance_reduction_factor_at_half=float(v_full / v_half) if v_half > 0.0 else math.inf,
+        variance_reduction_factor_at_half=float(v_full / v_half) if v_half > 0.0 else 1.0,
     )
 
 
@@ -1568,7 +1579,7 @@ def build_economy_worldsense_receipt(*, skip_census: bool = False,
         "recommended_fraction": hint.recommended_fraction,
         "recommended_lambda": hint.recommended_lambda,
         "growth_optimal_per_period": growth_opt,
-        "growth_sacrifice_at_recommended": hint.points[-1]["growth_per_period"] if hint.points else 0.0,
+        "growth_sacrifice_at_recommended": hint.growth_sacrifice_at_recommended,
         "variance_reduction_factor_at_half_kelly": hint.variance_reduction_factor_at_half,
         "hint_tier": EPISTEMIC_TIER,
         "fractional_ray": list(hint.points),

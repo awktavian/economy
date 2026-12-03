@@ -57,7 +57,7 @@ Then immediately verify with `lake env lean Economy/Foo.lean 2>&1 | tail -20`. W
 |---|---|---|
 | `Calibration` | entry point, three canonical parameter sets | V1-V6 validation theorems |
 | `TaskModel` | Cobb-Douglas foundation + Hulten | `log_Y_eq`, `hulten_discrete`, `acemoglu_macro_bound` |
-| `CES` | elasticity of substitution | `ces_to_cobb_douglas_limit`, `sigmoidToRho_pos_iff` |
+| `CES` | elasticity of substitution | `ces_to_cobb_douglas_limit`, `sigmaToRho_pos_iff` |
 | `IntelligenceTrajectory` | growth shapes | `intelligenceLevel_strictMono`, `intelligenceLevel_from_slope` |
 | `Macro` | Solow + Ghost GDP + factor income | `ghost_gdp_constant_labor`, `factor_income_exhausts` |
 | `ScenarioSpace` | five-trajectory dominance lattice | `gdp_dominance_from_intelligence_dominance`, `welfare_can_diverge_under_any_trajectory` |

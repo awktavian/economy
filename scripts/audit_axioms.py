@@ -1121,6 +1121,7 @@ _MD_COUNT_RE = re.compile(
 #: failure-mode bullet's label.
 _SPINE_ROW_RE = re.compile(r"^\s*\|\s*`([A-Za-z_][A-Za-z0-9_]*)`\s*\|")
 _SPINE_BULLET_RE = re.compile(r"^\s*[-*]\s*`([A-Za-z_][A-Za-z0-9_]*)`\s*[—–-]")
+_SPINE_DECL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 _HARD_RULE_HEADING_RE = re.compile(r"^#{1,6}\s.*hard rule", re.I)
 _HARD_RULE_ITEM_RE = re.compile(r"^\s*(\d+)\.\s")
 _HEADING_RE = re.compile(r"^#{1,6}\s")
@@ -1299,17 +1300,41 @@ def guide_violations(root, docs=None, gate_source=None):
                     v.append("%s:%d: `make %s` is not a rule the Makefile defines (%s)"
                              % (rel, no, tok, ", ".join(sorted(rules))))
 
-    # 3. The spine the guide lists must be files that exist.
+    # 3. The spine the guide lists must be files that exist, and every
+    #    backticked Lean identifier cited on a spine row or failure-mode
+    #    bullet must resolve to a public declaration in that module.
+    module_decls_cache = {}
     for no, line in guide_prose:
         for rx in (_SPINE_ROW_RE, _SPINE_BULLET_RE):
             m = rx.match(line)
             if not m:
                 continue
             name = m.group(1)
-            if not os.path.isfile(os.path.join(root, "Economy", name + ".lean")):
+            mod_rel = os.path.join("Economy", name + ".lean")
+            mod_path = os.path.join(root, mod_rel)
+            if not os.path.isfile(mod_path):
                 v.append("%s:%d: the guide lists module `%s` but `Economy/%s.lean` "
                          "does not exist — a reader sent to edit it edits nothing"
                          % (guide_rel, no, name, name))
+                break
+            decls = module_decls_cache.get(name)
+            if decls is None:
+                scan, _code = scan_source(mod_rel, read_text(mod_path))
+                decls = set()
+                for d in scan.decls:
+                    if not d.private:
+                        decls.add(d.name)
+                        decls.add(d.full)
+                module_decls_cache[name] = decls
+            rest = line[m.end():]
+            for span in _MD_INLINE_CODE_RE.finditer(rest):
+                ident = span.group(1).strip()
+                if not _SPINE_DECL_RE.match(ident):
+                    continue
+                if ident not in decls:
+                    v.append("%s:%d: the guide cites `%s` under module `%s`, but "
+                             "`Economy/%s.lean` declares no such public name"
+                             % (guide_rel, no, ident, name, name))
             break
 
     # 4. The gate cites rules by number; the guide must still have them.
