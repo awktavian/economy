@@ -2072,5 +2072,146 @@ class HardeningReadmeForecastAndWorkflow(Fixture):
         self.assertTrue(os.path.isfile(nested))
 
 
+class HardeningMaskingEnvAndFailClosed(SubprocessPatched):
+    """Pin guillemet identifiers, unclosed raw strings, multiline modifiers/decide,
+    GIT_* env stripping, CLI bounds, and symlink-safe atomic writes."""
+
+    def test_guillemet_escaped_identifiers_never_swallow_code(self):
+        src = (
+            'def «foo--bar» := sorry\n'
+            'def «foo/-bar» := sorry\n'
+            'def «foo"bar» := sorry\n'
+            "def «foo'bar» := sorry\n"
+            'def «interp» := s!"x={«a}b» + sorry}"\n'
+        )
+        stripped = A.strip_comments(src)
+        self.assertEqual(len(stripped), len(src))
+        scan, _ = A.scan_source("T.lean", src)
+        self.assertEqual(scan.sorry, [1, 2, 3, 4, 5])
+
+    def test_unclosed_raw_strings_fail_closed_without_swallowing_code(self):
+        for case in (
+            'def a := r#"unclosed\ntheorem bad : P := by sorry\n',
+            'def b := #"unclosed\ntheorem bad : P := by sorry\n',
+            'def c := #[[unclosed\ntheorem bad : P := by sorry\n',
+            'def d := r"unclosed\ntheorem bad : P := by sorry\n',
+        ):
+            scan, _ = A.scan_source("T.lean", case)
+            self.assertEqual(scan.sorry, [2], case)
+
+    def test_standalone_modifiers_and_multiline_decide_plus_native(self):
+        src = (
+            "namespace Economy\n"
+            "private\n"
+            "theorem hidden_a : P := by rfl\n"
+            "private @[inline]\n"
+            "theorem hidden_b : P := by rfl\n"
+            "theorem bad_nd1 : P := by\n"
+            "  decide\n"
+            "    +native\n"
+            "theorem bad_nd2 : P := by\n"
+            "  _root_.decide +revert\n"
+            "    +native\n"
+            "end Economy\n"
+        )
+        scan, _ = A.scan_source("Economy/Mod.lean", src)
+        by_name = {d.name: d for d in scan.decls}
+        self.assertTrue(by_name["hidden_a"].private)
+        self.assertTrue(by_name["hidden_b"].private)
+        self.assertEqual(scan.native_decide, [7, 10])
+
+    def test_subprocess_env_strips_git_overrides(self):
+        seen_envs = []
+        fake = self.install()
+        real_run = fake.run
+
+        def spy_run(argv, **kw):
+            seen_envs.append((argv, kw.get("env")))
+            return real_run(argv, **kw)
+
+        fake.run = spy_run
+        old = {k: os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+        os.environ["GIT_DIR"] = "/tmp/foreign-git"
+        os.environ["GIT_WORK_TREE"] = "/tmp/foreign-wt"
+        os.environ["GIT_INDEX_FILE"] = "/tmp/foreign-idx"
+        try:
+            self.audit(["Economy.a"])
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.assertGreaterEqual(len(seen_envs), 3)  # acquire, probe, release
+        for argv, env in seen_envs:
+            self.assertIsInstance(env, dict, argv)
+            self.assertFalse(
+                any(k.startswith("GIT_") for k in env),
+                (argv, [k for k in env if k.startswith("GIT_")]),
+            )
+
+    def test_kernel_signal_exit_is_walled_and_nonzero_partial_leaves_note(self):
+        # Negative return code (signal kill) must be treated as a wall bound
+        fake_sig = self.install(probe_rc=-9)
+        status = {}
+        _f, _u, errors, _n = self.audit(["Economy.a"], batch=1, status=status)
+        self.assertEqual(status["lost"], ["Economy.a"])
+        self.assertTrue(any(e.startswith(A.WALL_TAG) for e in errors), errors)
+        self.assertEqual(len(fake_sig.probes), 1)
+
+        # Non-zero exit even when an axiom line was printed must record a note
+        self.install(probe_rc=1)
+        found, unknown, errors, notes = self.audit(["Economy.a"], batch=1)
+        self.assertIn("Economy.a", found)
+        self.assertEqual((unknown, errors), ([], []))
+        self.assertTrue(any("exited rc=1" in n for n in notes), notes)
+
+    def test_invalid_numeric_bounds_and_cli_fail_closed(self):
+        for bad_batch in (0, -1, True):
+            with self.assertRaises(RuntimeError):
+                A.run_kernel_audit(self.tmp, ["Economy.a"], batch=bad_batch, lake=self.lake)
+        for bad_timeout in (0, -5, False):
+            with self.assertRaises(RuntimeError):
+                A.run_kernel_audit(self.tmp, ["Economy.a"], timeout=bad_timeout, lake=self.lake)
+        for bad_wait in (-1, True):
+            with self.assertRaises(A.SlotRefused):
+                A.BuildSlot(self.tmp, wait=bad_wait, enabled=False)
+
+        for bad_argv in (
+            ["--root", REPO_ROOT, "--check", "--batch", "0"],
+            ["--root", REPO_ROOT, "--check", "--timeout", "0"],
+            ["--root", REPO_ROOT, "--check", "--slot-wait", "-1"],
+            ["--root", os.path.join(self.tmp, "does-not-exist"), "--check"],
+            ["--root", REPO_ROOT, "--check", "--json", ""],
+        ):
+            self.assertEqual(A.main(bad_argv), 2, bad_argv)
+
+    def test_atomic_writes_refuse_symlinks(self):
+        victim = write(os.path.join(self.tmp, "victim.txt"), "untouched\n")
+        sym_json = os.path.join(self.tmp, "out.json")
+        os.symlink(victim, sym_json)
+
+        c = A.census(REPO_ROOT)
+        _, _, report = A.evaluate(REPO_ROOT, skip_guide=True)
+        with self.assertRaises(OSError):
+            A.emit_json(sym_json, REPO_ROOT, c, report)
+        self.assertEqual(
+            A.main(["--root", REPO_ROOT, "--check", "--quiet", "--json", sym_json]),
+            2,
+        )
+
+        # write_census_block must also refuse a symlinked README.md
+        mini = os.path.join(self.tmp, "mini-repo")
+        write(
+            os.path.join(mini, "Economy", "A.lean"),
+            "namespace Economy\ntheorem t : True := by trivial\nend Economy\n",
+        )
+        os.symlink(victim, os.path.join(mini, "README.md"))
+        with self.assertRaises(SystemExit):
+            A.write_census_block(mini)
+        self.assertEqual(A.read_text(victim), "untouched\n")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -376,6 +376,83 @@ class Cli(Fixture):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertTrue(os.path.isfile(out))
 
+    def test_json_refuses_symlink_directory_and_empty_path(self):
+        victim = write(os.path.join(self.tmp, "victim.txt"), "keep-me\n")
+        sym_out = os.path.join(self.tmp, "link.json")
+        os.symlink(victim, sym_out)
+        for bad_out in (sym_out, self.tmp, ""):
+            proc = self.run_cli("--root", self.root, "--plan", "--json", bad_out)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        with open(victim, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "keep-me\n")
+
+    def test_empty_root_exits_refused(self):
+        proc = self.run_cli("--root", "", "--plan")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("WARM-CACHE REFUSED", proc.stdout)
+
+
+class HardeningSafety(Fixture):
+    """Pin APFS casing, bidirectional aliasing, NUL paths, and fail-closed states."""
+
+    def test_case_colliding_link_name_is_drift_on_case_insensitive_volume(self):
+        probe = os.path.join(self.tmp, "case-probe2")
+        os.makedirs(os.path.join(probe, "Mixed"))
+        if not os.path.isdir(os.path.join(probe, "mixed")):
+            self.skipTest("volume is case-sensitive; nothing to collide")
+        pkgs_dir = os.path.join(self.root, ".lake", "packages")
+        os.makedirs(pkgs_dir, exist_ok=True)
+        # Wrong casing for the link entry itself (`cli` instead of manifest `Cli`).
+        os.symlink(os.path.join(self.gen, "Cli"), os.path.join(pkgs_dir, "cli"))
+        self.assertEqual(self.states()["Cli"], "drift")
+
+    def test_bidirectional_aliasing_generation_or_pkg_inside_repo_refused(self):
+        # 1. Warm generation nested inside the checkout root
+        nested_cache = os.path.join(self.root, "inner-cache")
+        nested_gen = os.path.join(nested_cache, "mathlib", REV)
+        for n in PACKAGES:
+            write(
+                os.path.join(nested_gen, n, ".lake", "build", "lib", "lean", "%s.olean" % n),
+                "olean",
+            )
+        os.environ[W.ROOT_ENV] = nested_cache
+        with self.assertRaises(W.WarmRefused):
+            W.plan(self.root)
+
+        # 2. Generation package target symlinked back inside the checkout root
+        os.environ[W.ROOT_ENV] = self.cache
+        inside = os.path.join(self.root, "loopback-pkg")
+        write(os.path.join(inside, ".lake", "build", "lib", "lean", "Cli.olean"), "olean")
+        cli_gen = os.path.join(self.gen, "Cli")
+        shutil.rmtree(cli_gen)
+        os.symlink(inside, cli_gen)
+        with self.assertRaises(W.WarmRefused):
+            W.plan(self.root)
+
+    def test_nul_and_empty_paths_refused(self):
+        for bad in ("", "   ", "bad\x00root"):
+            with self.assertRaises(W.WarmRefused):
+                W.repo_root(bad)
+        with self.assertRaises(ValueError):
+            W._atomic_write_json("bad\x00out.json", {"ok": True})
+
+    def test_blocking_uses_fail_closed_allowlist(self):
+        # Unknown state must always block (fail-closed)
+        unknown_rows = [("mathlib", "mystery_state", "unexpected", None)]
+        self.assertEqual(len(W.blocking(unknown_rows, applied=False)), 1)
+        self.assertEqual(len(W.blocking(unknown_rows, applied=True)), 1)
+        # Missing/empty are non-blocking in plan mode, blocking in applied mode
+        plan_rows = [
+            ("mathlib", "linked", "ok", "/gen/mathlib"),
+            ("batteries", "missing", "will link", "/gen/batteries"),
+            ("Cli", "empty", "empty dir", "/gen/Cli"),
+        ]
+        self.assertEqual(W.blocking(plan_rows, applied=False), [])
+        applied_blockers = W.blocking(plan_rows, applied=True)
+        self.assertEqual(len(applied_blockers), 2)
+        self.assertTrue(any(b.startswith("batteries ") for b in applied_blockers))
+        self.assertTrue(any(b.startswith("Cli ") for b in applied_blockers))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

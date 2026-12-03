@@ -50,6 +50,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 
 #: Manifest name -> the name the cache generation may use on a case-insensitive
 #: volume. Resolved by lookup, never assumed; see `match_package`.
@@ -67,13 +68,24 @@ ROOT_CANDIDATES = (
     os.path.expanduser("~/.lean-cache"),
 )
 
+#: Only these per-package states are non-blocking in plan mode; apply mode
+#: requires every package to end in `"linked"`. Any other (or unknown) state
+#: fails closed as blocking.
+PLAN_READY_STATES = frozenset(("linked", "missing", "empty"))
+APPLY_READY_STATES = frozenset(("linked",))
+
 
 class WarmRefused(RuntimeError):
     """The warm generation cannot serve this checkout. Never repaired by force."""
 
 
 def repo_root(default=None):
-    here = default or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if default is not None:
+        if not isinstance(default, str) or not default.strip() or "\x00" in default:
+            raise WarmRefused("invalid checkout root path: %r" % (default,))
+        here = default
+    else:
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return os.path.abspath(here)
 
 
@@ -157,9 +169,9 @@ def cache_roots():
     override = os.environ.get(ROOT_ENV)
     if override is not None:
         stripped = override.strip()
-        if not stripped:
+        if not stripped or "\x00" in stripped:
             raise WarmRefused(
-                "%s is set to an empty or whitespace path: %r" % (ROOT_ENV, override)
+                "%s is set to an empty, whitespace, or NUL path: %r" % (ROOT_ENV, override)
             )
         return [os.path.abspath(os.path.expanduser(stripped))]
     seen, out = set(), []
@@ -254,6 +266,23 @@ def same_dir(a, b):
 def state_of(link, gen, spelling):
     """Classify one destination path without touching it."""
     target = os.path.join(gen, spelling)
+    parent = os.path.dirname(link)
+    base = os.path.basename(link)
+    case_collisions = []
+    exact_present = False
+    if os.path.isdir(parent):
+        try:
+            siblings = os.listdir(parent)
+        except OSError:
+            siblings = []
+        exact_present = base in siblings
+        case_collisions = [e for e in siblings if e != base and e.lower() == base.lower()]
+    if not exact_present and case_collisions:
+        return (
+            "drift",
+            "case-mismatched entry %r in .lake/packages (manifest wants %r)"
+            % (case_collisions[0], base),
+        )
     if os.path.islink(link):
         try:
             raw = os.readlink(link)
@@ -284,9 +313,14 @@ def _check_packages_container(root, gen):
         raise WarmRefused("checkout root is not a directory: %s" % root)
     real_root = os.path.realpath(root)
     real_gen = os.path.realpath(gen)
-    if same_dir(root, gen) or real_root == real_gen or real_root.startswith(real_gen + os.sep):
+    if (
+        same_dir(root, gen)
+        or real_root == real_gen
+        or real_root.startswith(real_gen + os.sep)
+        or real_gen.startswith(real_root + os.sep)
+    ):
         raise WarmRefused(
-            "checkout root %s aliases or lives inside warm generation %s" % (root, gen)
+            "checkout root %s aliases or overlaps warm generation %s" % (root, gen)
         )
     lake_dir = os.path.join(root, ".lake")
     if os.path.islink(lake_dir):
@@ -313,6 +347,7 @@ def plan(root, log=None):
     packages = manifest_packages(root)
     gen, base = find_generation(packages)
     pkgs_dir = _check_packages_container(root, gen)
+    real_root = os.path.realpath(root)
     log("  warm generation %s (root %s, mathlib %s)"
         % (gen, base, mathlib_rev(packages)))
     rows = []
@@ -321,6 +356,13 @@ def plan(root, log=None):
         if spelling is None:
             rows.append((name, "absent", "the generation has no such package", ""))
             continue
+        target = os.path.join(gen, spelling)
+        real_target = os.path.realpath(target)
+        if real_target == real_root or real_target.startswith(real_root + os.sep):
+            raise WarmRefused(
+                "warm generation package %s resolves inside checkout root %s"
+                % (target, root)
+            )
         ok, why = package_warm(gen, spelling)
         if not ok:
             rows.append((name, "cold", "%s is not built: %s" % (spelling, why), ""))
@@ -328,7 +370,7 @@ def plan(root, log=None):
         link = os.path.join(pkgs_dir, name)
         state, note = state_of(link, gen, spelling) if os.path.isdir(pkgs_dir) \
             else ("missing", "absent")
-        rows.append((name, state, note, os.path.join(gen, spelling)))
+        rows.append((name, state, note, target))
     return gen, rows
 
 
@@ -350,6 +392,9 @@ def apply_links(root, log=None):
             continue
         link = os.path.join(pkgs_dir, name)
         if state == "empty":
+            if os.path.islink(link):
+                out.append((name, "drift", "replaced by symlink before removal", target))
+                continue
             try:
                 os.rmdir(link)          # only ever an EMPTY directory
             except OSError as exc:
@@ -358,6 +403,7 @@ def apply_links(root, log=None):
                 continue
         try:
             os.makedirs(pkgs_dir, exist_ok=True)
+            _check_packages_container(root, gen)
             os.symlink(target, link)
         except OSError as exc:
             out.append((name, "error", str(exc), target))
@@ -367,13 +413,46 @@ def apply_links(root, log=None):
     return gen, out
 
 
-def blocking(rows):
+def blocking(rows, *, applied=False):
     """Packages that make a build against this generation unsound to run."""
+    ready_states = APPLY_READY_STATES if applied else PLAN_READY_STATES
     bad = []
     for name, state, note, _t in rows:
-        if state in ("drift", "real", "file", "error", "absent", "cold"):
+        if state not in ready_states:
             bad.append("%s (%s: %s)" % (name, state, note))
     return bad
+
+
+def _atomic_write_json(path, payload):
+    """Write JSON atomically without following a symlink at the destination."""
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        raise ValueError("invalid --json output path: %r" % (path,))
+    abs_path = os.path.abspath(path)
+    if os.path.islink(abs_path):
+        raise OSError("refusing to write --json through symlink: %s" % abs_path)
+    if os.path.isdir(abs_path):
+        raise OSError("refusing to write --json to directory: %s" % abs_path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".warm-cache-", suffix=".tmp", dir=parent or "."
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True, allow_nan=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.path.islink(abs_path):
+            raise OSError("refusing to write --json through symlink: %s" % abs_path)
+        os.replace(tmp_path, abs_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv=None):
@@ -388,9 +467,9 @@ def main(argv=None):
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
 
-    root = repo_root(args.root)
     log = (lambda m: None) if args.quiet else print
     try:
+        root = repo_root(args.root)
         gen, rows = (apply_links(root, log) if args.apply else plan(root, log))
     except WarmRefused as exc:
         print("WARM-CACHE REFUSED: %s" % exc)
@@ -401,8 +480,8 @@ def main(argv=None):
               " copy of it.")
         return 1
 
-    bad = blocking(rows)
-    if args.json_out:
+    bad = blocking(rows, applied=bool(args.apply))
+    if args.json_out is not None:
         payload = {
             "root": root,
             "generation": gen,
@@ -412,12 +491,12 @@ def main(argv=None):
             "blocking": bad,
             "ready": not bad,
         }
-        json_parent = os.path.dirname(os.path.abspath(args.json_out))
-        if json_parent:
-            os.makedirs(json_parent, exist_ok=True)
-        with open(args.json_out, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=True)
-            fh.write("\n")
+        try:
+            _atomic_write_json(args.json_out, payload)
+        except (OSError, ValueError) as exc:
+            print("WARM-CACHE ERROR: cannot write --json %s: %s"
+                  % (args.json_out, exc), file=sys.stderr)
+            return 2
 
     counts = {}
     for _n, s, _d, _t in rows:

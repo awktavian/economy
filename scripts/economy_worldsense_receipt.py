@@ -123,6 +123,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -238,8 +239,19 @@ class NumericalEconomyError(ValueError):
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _PROOF_GRADE_KEYS = frozenset(
     word.replace(" ", "_").replace("-", "_").upper()
-    for word in (*PROOF_GRADE_WORDS, "FORMAL_THEOREM")
+    for word in (*PROOF_GRADE_WORDS, "PROVEN", "FORMAL_THEOREM")
 )
+_PROOF_GRADE_SINGLE_WORDS = frozenset({"THEOREM", "CLOSED", "PROVED", "PROVEN", "PROVABLY"})
+_PROOF_GRADE_COMPOUND_WORDS: tuple[tuple[str, ...], ...] = (
+    ("KERNEL", "CLEAN"),
+    ("FORMAL", "THEOREM"),
+)
+
+
+def _require_finite_result(value: float, name: str) -> float:
+    if not math.isfinite(value):
+        raise NumericalEconomyError(f"{name}_overflow_or_nonfinite")
+    return value
 
 
 def _require_int(value: object, name: str, *, minimum: int | None = None) -> int:
@@ -296,10 +308,19 @@ def normalise(weights: Sequence[float]) -> tuple[float, ...]:
         raise NumericalEconomyError("weights_empty")
     if any(v < 0.0 for v in values):
         raise NumericalEconomyError("weights_negative")
-    total = math.fsum(values)
+    peak = max(values)
+    if peak <= 0.0:
+        raise NumericalEconomyError("weights_sum_to_zero")
+    if 1e-100 <= peak <= 1e100:
+        total = math.fsum(values)
+        if total <= 0.0 or not math.isfinite(total):
+            raise NumericalEconomyError("weights_sum_to_zero")
+        return tuple(v / total for v in values)
+    scaled = [v / peak for v in values]
+    total = math.fsum(scaled)
     if total <= 0.0 or not math.isfinite(total):
         raise NumericalEconomyError("weights_sum_to_zero")
-    return tuple(v / total for v in values)
+    return tuple(s / total for s in scaled)
 
 
 def dot(a: Sequence[float], b: Sequence[float]) -> float:
@@ -308,7 +329,11 @@ def dot(a: Sequence[float], b: Sequence[float]) -> float:
     vb = _coerce_finite_floats(b, "dot.b")
     if len(va) != len(vb):
         raise NumericalEconomyError("dot_support_mismatch")
-    return math.fsum(x * y for x, y in zip(va, vb))
+    try:
+        res = math.fsum(x * y for x, y in zip(va, vb))
+    except OverflowError as exc:
+        raise NumericalEconomyError("dot_overflow") from exc
+    return _require_finite_result(res, "dot")
 
 
 def l2_squared(a: Sequence[float], b: Sequence[float]) -> float:
@@ -317,7 +342,11 @@ def l2_squared(a: Sequence[float], b: Sequence[float]) -> float:
     vb = _coerce_finite_floats(b, "l2.b")
     if len(va) != len(vb):
         raise NumericalEconomyError("l2_support_mismatch")
-    return math.fsum((x - y) ** 2 for x, y in zip(va, vb))
+    try:
+        res = math.fsum((x - y) ** 2 for x, y in zip(va, vb))
+    except OverflowError as exc:
+        raise NumericalEconomyError("l2_overflow") from exc
+    return _require_finite_result(res, "l2")
 
 
 def kl_divergence(probs: Sequence[float], reference: Sequence[float], *,
@@ -344,8 +373,17 @@ def kl_divergence(probs: Sequence[float], reference: Sequence[float], *,
             continue
         if qi <= 0.0:
             raise NumericalEconomyError(f"{name}_support_violation")
-        terms.append(pi * math.log(pi / qi))
-    res = math.fsum(terms)
+        ratio = pi / qi
+        if math.isfinite(ratio) and ratio > 0.0:
+            term = pi * math.log(ratio)
+        else:
+            term = pi * (math.log(pi) - math.log(qi))
+        terms.append(_require_finite_result(term, f"{name}_term"))
+    try:
+        res = math.fsum(terms)
+    except OverflowError as exc:
+        raise NumericalEconomyError(f"{name}_overflow") from exc
+    res = _require_finite_result(res, name)
     return 0.0 if res == 0.0 else res
 
 
@@ -422,7 +460,13 @@ class SplitMix64:
         hi = _require_scalar(high, "uniform.high")
         if hi < lo:
             raise NumericalEconomyError("uniform_bounds_inverted")
-        return lo + (hi - lo) * self.unit()
+        u = self.unit()
+        span = hi - lo
+        if math.isfinite(span):
+            res = lo + span * u
+        else:
+            res = lo * (1.0 - u) + hi * u
+        return _require_finite_result(res, "uniform")
 
     def simplex(self, size: int, *, floor: float = 1e-9) -> tuple[float, ...]:
         """A strictly positive simplex point via ``-log u`` exponentials."""
@@ -515,21 +559,34 @@ class CobbDouglasExchange:
         return len(self.alpha[0])
 
     def aggregate_endowment(self) -> tuple[float, ...]:
-        return tuple(
-            math.fsum(self.omega[i][j] for i in range(self.n_consumers))
-            for j in range(self.n_goods)
-        )
+        try:
+            agg = tuple(
+                _require_finite_result(
+                    math.fsum(self.omega[i][j] for i in range(self.n_consumers)),
+                    "aggregate_endowment",
+                )
+                for j in range(self.n_goods)
+            )
+        except OverflowError as exc:
+            raise NumericalEconomyError("aggregate_endowment_overflow") from exc
+        return agg
 
     def matrix_a(self) -> tuple[tuple[float, ...], ...]:
         """``A_jk = sum_i alpha_ij omega_ik`` (value-weighted endowment matrix)."""
         n = self.n_goods
-        return tuple(
-            tuple(
-                math.fsum(self.alpha[i][j] * self.omega[i][k] for i in range(self.n_consumers))
-                for k in range(n)
+        try:
+            return tuple(
+                tuple(
+                    _require_finite_result(
+                        math.fsum(self.alpha[i][j] * self.omega[i][k] for i in range(self.n_consumers)),
+                        "matrix_a",
+                    )
+                    for k in range(n)
+                )
+                for j in range(n)
             )
-            for j in range(n)
-        )
+        except OverflowError as exc:
+            raise NumericalEconomyError("matrix_a_overflow") from exc
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -577,7 +634,10 @@ def marshallian_demand(exchange: CobbDouglasExchange, prices: Sequence[float]
     rows: list[tuple[float, ...]] = []
     for i in range(ex.n_consumers):
         inc = dot(p, ex.omega[i])
-        rows.append(tuple(ex.alpha[i][j] * inc / p[j] for j in range(ex.n_goods)))
+        rows.append(tuple(
+            _require_finite_result(ex.alpha[i][j] * inc / p[j], "marshallian_demand")
+            for j in range(ex.n_goods)
+        ))
     return tuple(rows)
 
 
@@ -588,10 +648,16 @@ def excess_demand(exchange: CobbDouglasExchange, prices: Sequence[float]
     p = _coerce_finite_floats(prices, "prices")
     demand = marshallian_demand(ex, p)
     omega = ex.aggregate_endowment()
-    return tuple(
-        math.fsum(demand[i][j] for i in range(ex.n_consumers)) - omega[j]
-        for j in range(ex.n_goods)
-    )
+    try:
+        return tuple(
+            _require_finite_result(
+                math.fsum(demand[i][j] for i in range(ex.n_consumers)) - omega[j],
+                "excess_demand",
+            )
+            for j in range(ex.n_goods)
+        )
+    except OverflowError as exc:
+        raise NumericalEconomyError("excess_demand_overflow") from exc
 
 
 def walras_residual(exchange: CobbDouglasExchange, prices: Sequence[float]
@@ -680,10 +746,15 @@ def _tatonnement(exchange: CobbDouglasExchange, p0: Sequence[float], *,
         accepted = False
         trial_step = step
         for _ in range(60):  # strict monotone backtracking
-            if any(1.0 + trial_step * rz[j] <= 0.0 for j in range(n)):
+            factors = [1.0 + trial_step * rz[j] for j in range(n)]
+            if any(not math.isfinite(f) or f <= 0.0 for f in factors):
                 trial_step *= 0.5
                 continue
-            cand = list(normalise([p[j] * (1.0 + trial_step * rz[j]) for j in range(n)]))
+            scaled_p = [p[j] * factors[j] for j in range(n)]
+            if any(not math.isfinite(v) or v <= 0.0 for v in scaled_p):
+                trial_step *= 0.5
+                continue
+            cand = list(normalise(scaled_p))
             if any(v <= 0.0 for v in cand):
                 trial_step *= 0.5
                 continue
@@ -1065,8 +1136,6 @@ def parse_forecast_exposures(root: Path | str | None = None) -> dict[str, Any]:
     ``calBEA2026`` and ``calPessimistic`` omit. A missing file is a typed absence,
     not a fabricated panel.
     """
-    base = Path(root) if root is not None else REPO_ROOT
-    path = base / FORECAST_TABLE_REL
     result: dict[str, Any] = {
         "source": FORECAST_TABLE_REL,
         "present": False,
@@ -1078,12 +1147,21 @@ def parse_forecast_exposures(root: Path | str | None = None) -> dict[str, Any]:
         "not_forecast_accuracy": True,
         "absence": None,
     }
-    if not path.is_file():
+    try:
+        if root is not None and isinstance(root, str) and "\x00" in root:
+            raise ValueError("nul_byte_in_path")
+        base = Path(root) if root is not None else REPO_ROOT
+        path = base / FORECAST_TABLE_REL
+        is_file = path.is_file()
+    except (OSError, TypeError, ValueError) as exc:
+        result["absence"] = f"forecast_table_invalid_path:{type(exc).__name__}"
+        return result
+    if not is_file:
         result["absence"] = "forecast_table_missing"
         return result
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         result["absence"] = f"forecast_table_unreadable:{type(exc).__name__}"
         return result
 
@@ -1231,14 +1309,14 @@ def kelly_bernoulli(rng: SplitMix64, *, win_prob: float, odds: float,
         raise NumericalEconomyError("kelly_odds_must_be_positive")
 
     def g(f: float) -> float:
-        return p * math.log(1.0 + b * f) + (1.0 - p) * math.log(1.0 - f)
+        return p * math.log1p(b * f) + (1.0 - p) * math.log1p(-f)
 
     def g_prime(f: float) -> float:
         return (p * b / (1.0 + b * f)
                 - (1.0 - p) / (1.0 - f))
 
     def g_double_prime(f: float) -> float:
-        return (-p * b * b / (1.0 + b * f) ** 2
+        return (-p * (b / (1.0 + b * f)) ** 2
                 - (1.0 - p) / (1.0 - f) ** 2)
 
     # Since 0 < p < 1 and b > 0 in IEEE-754 float64, closed <= p < 1.0 strictly,
@@ -1254,12 +1332,15 @@ def kelly_bernoulli(rng: SplitMix64, *, win_prob: float, odds: float,
     else:
         kkt_residual = abs(g_prime(f_star))
 
-    g_star = g(f_star)
-    comp_hi = max(1.0 - 1e-9, 0.5 * (f_star + 1.0))
+    g_star = _require_finite_result(g(f_star), "kelly_bernoulli_growth")
+    kkt_residual = _require_finite_result(kkt_residual, "kelly_bernoulli_kkt")
+    second_deriv = _require_finite_result(g_double_prime(f_star), "kelly_bernoulli_concavity")
+    strict_upper = math.nextafter(1.0, 0.0)
+    comp_hi = min(max(1.0 - 1e-9, 0.5 * (f_star + 1.0)), strict_upper)
     min_gap = math.inf
     violations = 0
     for _ in range(n_comp):
-        f = gen.uniform(0.0, comp_hi)
+        f = min(gen.uniform(0.0, comp_hi), strict_upper)
         gap = g_star - g(f)
         min_gap = min(min_gap, gap)
         if gap < -IDENTITY_TOL:
@@ -1272,7 +1353,7 @@ def kelly_bernoulli(rng: SplitMix64, *, win_prob: float, odds: float,
         fraction=float(f_star),
         fraction_closed_form=float(closed),
         kkt_residual=float(kkt_residual),
-        concavity_second_derivative=float(g_double_prime(f_star)),
+        concavity_second_derivative=float(second_deriv),
         growth_at_optimum=float(g_star),
         dominance_min_gap=float(min_gap),
         dominance_violations=violations,
@@ -1349,37 +1430,75 @@ def kelly_portfolio(rng: SplitMix64, *, risk_free: float, up: float, down: float
                 + (1.0 - pu) * (d - rf) / a_down(f))
 
     def g_double_prime(f: float) -> float:
-        return (-pu * (u - rf) ** 2 / a_up(f) ** 2
-                - (1.0 - pu) * (d - rf) ** 2 / a_down(f) ** 2)
+        return (-pu * ((u - rf) / a_up(f)) ** 2
+                - (1.0 - pu) * ((d - rf) / a_down(f)) ** 2)
 
-    fmax = rf / (rf - d) if rf > d else 1.0
-    if not math.isfinite(fmax) or fmax <= 0.0:
-        raise NumericalEconomyError("portfolio_nonfinite_upper_bound")
-    # Scale the upper-boundary guard proportionally when fmax is large so
-    # float64 ULP absorption never collapses ``fmax - margin == fmax`` (where
-    # ``a_down(fmax) == 0``), while keeping ``1e-9`` unchanged on ``fmax <= 1000``.
-    margin = max(1e-9, fmax * 1e-12)
-    hi = fmax - margin
-    if not (0.0 < hi < fmax) or a_down(hi) <= 0.0:
-        raise NumericalEconomyError("portfolio_degenerate_bankruptcy_boundary")
-    if g_prime(0.0) <= 0.0:
-        f_star = 0.0
-        kkt = max(g_prime(0.0), 0.0)
-    elif g_prime(hi) >= 0.0:
-        f_star = hi
-        kkt = 0.0
+    if rf <= d:
+        # Risky asset dominates or matches risk-free in both states; there is no
+        # bankruptcy boundary on [0, 1], so the admissible domain is closed [0, 1].
+        fmax = 1.0
+        hi = 1.0
+        if g_prime(0.0) <= 0.0:
+            f_star = 0.0
+            kkt = max(g_prime(0.0), 0.0)
+        elif g_prime(1.0) >= 0.0:
+            f_star = 1.0
+            kkt = max(-g_prime(1.0), 0.0)
+        else:
+            lo_b, hi_b = 0.0, 1.0
+            for _ in range(200):
+                mid = 0.5 * (lo_b + hi_b)
+                if g_prime(mid) > 0.0:
+                    lo_b = mid
+                else:
+                    hi_b = mid
+            f_star = 0.5 * (lo_b + hi_b)
+            kkt = abs(g_prime(f_star))
     else:
-        lo_b, hi_b = 0.0, hi
-        for _ in range(200):
-            mid = 0.5 * (lo_b + hi_b)
-            if g_prime(mid) > 0.0:
-                lo_b = mid
+        fmax = rf / (rf - d)
+        if not math.isfinite(fmax) or fmax <= 0.0:
+            raise NumericalEconomyError("portfolio_nonfinite_upper_bound")
+        # Scale the upper-boundary guard proportionally when fmax is large so
+        # float64 ULP absorption never collapses ``fmax - margin == fmax`` (where
+        # ``a_down(fmax) == 0``), while keeping ``1e-9`` unchanged on ``fmax <= 1000``.
+        margin = max(1e-9, fmax * 1e-12)
+        hi = fmax - margin
+        if not (0.0 < hi < fmax) or a_down(hi) <= 0.0:
+            raise NumericalEconomyError("portfolio_degenerate_bankruptcy_boundary")
+        if g_prime(0.0) <= 0.0:
+            f_star = 0.0
+            kkt = max(g_prime(0.0), 0.0)
+        else:
+            # Because lim_{f -> fmax^-} g'(f) = -inf, if g'(hi) >= 0 the true
+            # interior root lies in (hi, fmax). Tighten hi toward fmax until
+            # g'(hi) < 0 rather than falsely reporting kkt = 0 at an arbitrary cap.
+            for _ in range(64):
+                if g_prime(hi) < 0.0:
+                    break
+                nxt = 0.5 * (hi + fmax)
+                if not (hi < nxt < fmax) or a_down(nxt) <= 0.0:
+                    break
+                hi = nxt
+            if g_prime(hi) >= 0.0:
+                f_star = hi
+                kkt = abs(g_prime(hi))
             else:
-                hi_b = mid
-        f_star = 0.5 * (lo_b + hi_b)
-        kkt = abs(g_prime(f_star))
+                lo_b, hi_b = 0.0, hi
+                for _ in range(200):
+                    mid = 0.5 * (lo_b + hi_b)
+                    if g_prime(mid) > 0.0:
+                        lo_b = mid
+                    else:
+                        hi_b = mid
+                f_star = 0.5 * (lo_b + hi_b)
+                kkt = abs(g_prime(f_star))
 
-    g_star = g(f_star)
+    g_star = _require_finite_result(g(f_star), "kelly_portfolio_growth")
+    kkt = _require_finite_result(kkt, "kelly_portfolio_kkt")
+    second_deriv = _require_finite_result(
+        g_double_prime(_clamp_domain(f_star, 0.0, hi)),
+        "kelly_portfolio_concavity",
+    )
     min_gap = math.inf
     violations = 0
     for _ in range(n_comp):
@@ -1394,7 +1513,7 @@ def kelly_portfolio(rng: SplitMix64, *, risk_free: float, up: float, down: float
         fraction=float(f_star),
         fraction_upper_bound=float(fmax),
         kkt_residual=float(kkt),
-        concavity_second_derivative=float(g_double_prime(_clamp_domain(f_star, 0.0, hi))),
+        concavity_second_derivative=float(second_deriv),
         growth_at_optimum=float(g_star),
         dominance_min_gap=float(min_gap),
         dominance_violations=violations,
@@ -1452,11 +1571,14 @@ def fractional_kelly_tradeoff(*, win_prob: float, odds: float,
             raise NumericalEconomyError("fractional_kelly_bankruptcy_fraction")
 
     def stats(f: float) -> tuple[float, float]:
-        lu = math.log(1.0 + b * f)
-        ld = math.log(1.0 - f)
+        lu = math.log1p(b * f)
+        ld = math.log1p(-f)
         mean = p * lu + (1.0 - p) * ld
-        var = max(0.0, p * lu * lu + (1.0 - p) * ld * ld - mean * mean)
-        return mean, var
+        var = p * (1.0 - p) * (lu - ld) ** 2
+        return (
+            _require_finite_result(mean, "fractional_kelly_mean"),
+            _require_finite_result(var, "fractional_kelly_var"),
+        )
 
     g_full, v_full = stats(f_full)
     points: list[dict[str, float]] = []
@@ -1639,6 +1761,11 @@ def _digest(payload: Any) -> str:
     return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
 
 
+def _clean_git_env() -> dict[str, str]:
+    """Strip GIT_* overrides so `git -C <REPO_ROOT>` reads only this repo."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def _git_rev_parse(*args: str) -> str:
     if not args:
         raise ValueError("_git_rev_parse_requires_a_revision")
@@ -1646,6 +1773,7 @@ def _git_rev_parse(*args: str) -> str:
         proc = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "rev-parse", *args],
             capture_output=True, text=True, timeout=10, check=False,
+            env=_clean_git_env(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return f"UNAVAILABLE:{type(exc).__name__}"
@@ -1679,13 +1807,26 @@ _REQUIRED_PROBABLY: dict[str, Any] = {
 
 
 def _has_proof_grade_word(value: object) -> bool:
+    if isinstance(value, (list, tuple)):
+        return any(_has_proof_grade_word(item) for item in value)
     if not isinstance(value, str):
         return False
     norm = value.strip().replace(" ", "_").replace("-", "_").upper()
     if norm in _PROOF_GRADE_KEYS:
         return True
-    tokens = set(re.findall(r"[A-Z0-9_]+", norm))
-    return bool(tokens & _PROOF_GRADE_KEYS)
+    words = re.findall(r"[A-Z0-9]+", norm)
+    if any(w in _PROOF_GRADE_SINGLE_WORDS for w in words):
+        return True
+    for compound in _PROOF_GRADE_COMPOUND_WORDS:
+        width = len(compound)
+        for idx in range(len(words) - width + 1):
+            if tuple(words[idx:idx + width]) == compound:
+                return True
+    return False
+
+
+def _has_provably_key(node: Mapping[Any, Any]) -> bool:
+    return any(isinstance(k, str) and k.strip().lower() == "provably" for k in node)
 
 
 def validate_economy_receipt_epistemics(receipt: dict[str, Any]) -> dict[str, Any]:
@@ -1728,21 +1869,41 @@ def validate_economy_receipt_epistemics(receipt: dict[str, Any]) -> dict[str, An
             raise ValueError(
                 f"probably.{field} must be {want!r} for a numerical observation, "
                 f"got {got!r}")
-    if _has_proof_grade_word(probably.get("truth_status")):
+    truth_status = probably.get("truth_status")
+    if not isinstance(truth_status, str) or not truth_status.strip():
+        raise ValueError(
+            f"probably.truth_status must be a non-empty string, got {truth_status!r}")
+    if _has_proof_grade_word(truth_status):
         raise ValueError(
             f"probably.truth_status asserts proof-grade vocabulary: "
-            f"{probably.get('truth_status')!r}")
+            f"{truth_status!r}")
     for gate_field in BOUNDARY_GATE_TIER_FIELDS:
         if _has_proof_grade_word(probably.get(gate_field)):
             raise ValueError(
                 f"probably.{gate_field} asserts proof-grade vocabulary: "
                 f"{probably.get(gate_field)!r}")
 
-    if "provably" in receipt:
+    if _has_provably_key(receipt):
         raise ValueError(
             "this receipt must not carry a 'provably' block: every quantity here "
             "is a numerical observation and the formal Lean surface is cited under "
             "formal_grounding, not claimed as a deduction")
+
+    grounding = receipt.get("formal_grounding")
+    if isinstance(grounding, dict):
+        kernel_ax = grounding.get("kernel_axioms")
+        if isinstance(kernel_ax, dict):
+            measured_here = kernel_ax.get("measured_here")
+            if not isinstance(measured_here, bool) or measured_here is not False:
+                raise ValueError(
+                    f"formal_grounding.kernel_axioms.measured_here must be bool "
+                    f"False on a numerical receipt, got {measured_here!r}")
+            for kx_field in ("value", "local_measurement"):
+                kx_val = kernel_ax.get(kx_field)
+                if _has_proof_grade_word(kx_val):
+                    raise ValueError(
+                        f"formal_grounding.kernel_axioms.{kx_field}={kx_val!r} "
+                        f"asserts proof-grade vocabulary on a numerical receipt")
 
     meter = receipt.get("z8_meter")
     if not isinstance(meter, dict):
@@ -1789,7 +1950,7 @@ def _reject_inflated_numerical_legs(node: Any, path: str = "receipt") -> None:
             raise ValueError(f"{path} contains non-finite float {node!r}")
         return
     if isinstance(node, dict):
-        if "provably" in node:
+        if _has_provably_key(node):
             raise ValueError(
                 f"{path} must not carry a 'provably' block: every quantity here "
                 f"is a numerical observation and the formal Lean surface is cited "
@@ -2091,6 +2252,7 @@ def build_economy_worldsense_receipt(*, skip_census: bool = False,
         "generated_utc": _utc_stamp(),
     }
     receipt["z8_meter"]["content_sha256"] = _digest(_digestible_content(receipt))
+    validate_economy_receipt_epistemics(receipt)
     return receipt
 
 
@@ -2150,6 +2312,45 @@ def render_summary(receipt: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r} is forbidden")
+        out[key] = value
+    return out
+
+
+def _atomic_write_text(raw_path: str, content: str) -> Path:
+    """Atomically write UTF-8 text without following a symlink at destination."""
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        raise ValueError(f"invalid output path {raw_path!r}")
+    abs_path = Path(os.path.abspath(raw_path))
+    if abs_path.is_symlink():
+        raise OSError(f"refusing to write through symlink: {abs_path}")
+    if abs_path.is_dir():
+        raise OSError(f"refusing to write to directory: {abs_path}")
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".economy-ws-", suffix=".tmp", dir=str(abs_path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if abs_path.is_symlink():
+            raise OSError(f"refusing to write through symlink: {abs_path}")
+        os.replace(tmp_name, abs_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return abs_path
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Deterministic Arrow-Debreu / proper-scoring / Kelly-growth "
@@ -2175,14 +2376,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="validate an existing receipt file's epistemics")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    if args.check_file:
+    if args.check_file is not None:
         def _forbid_json_nan(token: str) -> Any:
             raise ValueError(f"non-finite JSON constant {token!r} is forbidden")
 
         try:
+            if not args.check_file.strip() or "\x00" in args.check_file:
+                raise ValueError(f"invalid --check-file path {args.check_file!r}")
             doc = json.loads(
                 Path(args.check_file).read_text(encoding="utf-8"),
                 parse_constant=_forbid_json_nan,
+                object_pairs_hook=_reject_duplicate_json_keys,
             )
             validate_economy_receipt_epistemics(doc)
         except Exception as exc:  # noqa: BLE001 - a CLI reports, not tracebacks
@@ -2222,14 +2426,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     text = json.dumps(receipt, indent=2 if args.pretty else None,
                       sort_keys=args.pretty, allow_nan=False)
-    if args.out:
-        path = Path(args.out)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text + "\n", encoding="utf-8")
-        print(f"wrote {path} ({len(text) + 1} bytes)", file=sys.stderr)
+    if args.out is not None:
+        try:
+            written = _atomic_write_text(args.out, text + "\n")
+        except (OSError, ValueError) as exc:
+            print(f"economy_worldsense_receipt: cannot write --out {args.out!r}: "
+                  f"{type(exc).__name__}: {exc}", file=sys.stderr)
+            return 2
+        print(f"wrote {written} ({len(text) + 1} bytes)", file=sys.stderr)
     if args.json:
         print(text)
-    elif not args.out:
+    elif args.out is None:
         print(render_summary(receipt))
     return 1 if failed else 0
 

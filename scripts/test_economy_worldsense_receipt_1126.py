@@ -796,6 +796,160 @@ class ScaleInvarianceAndBoundaryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 E.validate_economy_receipt_epistemics(tampered)
 
+    def test_git_rev_parse_strips_git_env_overrides(self):
+        seen_env: dict[str, str] = {}
+
+        def fake_run(argv, **kw):
+            seen_env.clear()
+            seen_env.update(kw.get("env") or {})
+            return subprocess.CompletedProcess(argv, 0, stdout="deadbeef\n", stderr="")
+
+        old = {k: os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE")}
+        os.environ["GIT_DIR"] = "/tmp/foreign-git"
+        os.environ["GIT_WORK_TREE"] = "/tmp/foreign-wt"
+        real_run = E.subprocess.run
+        E.subprocess.run = fake_run  # type: ignore[assignment]
+        try:
+            out = E._git_rev_parse("HEAD")
+        finally:
+            E.subprocess.run = real_run  # type: ignore[assignment]
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(out, "deadbeef")
+        self.assertFalse(any(k.startswith("GIT_") for k in seen_env))
+
+    def test_extreme_scale_guards_normalise_dot_l2_kl_and_uniform(self):
+        # Extreme-scale normalisation without overflow or subnormal zero collapse
+        self.assertEqual(E.normalise([1e308, 1e308]), (0.5, 0.5))
+        self.assertEqual(E.normalise([1e-320, 1e-320]), (0.5, 0.5))
+        # Overflowing inner product / L2 raise typed NumericalEconomyError
+        with self.assertRaises(E.NumericalEconomyError):
+            E.dot([1e308], [1e308])
+        with self.assertRaises(E.NumericalEconomyError):
+            E.l2_squared([1e308], [-1e308])
+        # KL divergence handles ratio overflow (0.5 / 1e-310) via log-difference
+        kl = E.kl_divergence([0.5, 0.5], [1e-310, 1.0 - 1e-310])
+        self.assertTrue(math.isfinite(kl))
+        self.assertGreater(kl, 350.0)
+        # SplitMix64.uniform handles span > max float64 without emitting inf
+        rng = E.SplitMix64(12345)
+        for _ in range(20):
+            val = rng.uniform(-1e308, 1e308)
+            self.assertTrue(math.isfinite(val))
+            self.assertGreaterEqual(val, -1e308)
+            self.assertLessEqual(val, 1e308)
+
+    def test_kelly_edge_scales_portfolio_regimes_and_fractional_variance(self):
+        rng = E.SplitMix64(99)
+        # Huge odds must not overflow b*b in concavity second derivative
+        kb = E.kelly_bernoulli(rng, win_prob=0.6, odds=1e200, competitors=50)
+        self.assertTrue(math.isfinite(kb.concavity_second_derivative))
+        self.assertLess(kb.concavity_second_derivative, 0.0)
+        self.assertTrue(math.isfinite(kb.growth_at_optimum))
+        self.assertEqual(kb.dominance_violations, 0)
+
+        # Portfolio regime rf <= d (no bankruptcy on [0, 1]): exact optimum f* = 1.0
+        kp_dom = E.kelly_portfolio(
+            rng, risk_free=1.0, up=1.5, down=1.05, prob_up=0.6, competitors=50
+        )
+        self.assertEqual(kp_dom.fraction, 1.0)
+        self.assertEqual(kp_dom.fraction_upper_bound, 1.0)
+        self.assertEqual(kp_dom.kkt_residual, 0.0)
+        self.assertEqual(kp_dom.dominance_violations, 0)
+
+        # Portfolio regime rf > d with very steep upside: root very close to fmax
+        # must either be bracketed cleanly or report an honest non-zero KKT residual
+        kp_steep = E.kelly_portfolio(
+            rng, risk_free=1.0, up=1e12, down=0.5, prob_up=0.999999, competitors=50
+        )
+        self.assertTrue(math.isfinite(kp_steep.growth_at_optimum))
+        self.assertTrue(math.isfinite(kp_steep.concavity_second_derivative))
+        self.assertLess(kp_steep.kkt_residual, 1e-6)
+
+        # Fractional Kelly variance stays exact and non-negative even at tiny edge
+        fk = E.fractional_kelly_tradeoff(win_prob=0.500001, odds=1.0)
+        self.assertGreater(len(fk.points), 0)
+        for row in fk.points:
+            self.assertTrue(math.isfinite(row["log_return_variance"]))
+            self.assertGreater(row["log_return_variance"], 0.0)
+
+    def test_epistemics_compounds_case_insensitive_provably_and_kernel_axioms(self):
+        for bad_word in (
+            "THEOREM_GRADE",
+            "PROVED_BY_LEAN",
+            "PROVEN",
+            "KERNEL_CLEAN_V2",
+            "FORMAL_THEOREM_CHECK",
+            "PROVABLY_SOUND",
+            ["PROVED"],
+        ):
+            self.assertTrue(E._has_proof_grade_word(bad_word), bad_word)
+        self.assertFalse(E._has_proof_grade_word("NUMERICAL_OBSERVATION"))
+        self.assertFalse(E._has_proof_grade_word("KERNEL_NOT_MEASURED_HERE"))
+
+        base = E.build_economy_worldsense_receipt(
+            skip_census=True, price_samples=50, scoring_pairs=20, kelly_competitors=50
+        )
+        for mutator in (
+            lambda r: r.__setitem__("Provably", {"claim": "fake"}),
+            lambda r: r["kelly"].__setitem__("PROVABLY", {"claim": "fake"}),
+            lambda r: r["probably"].__setitem__("truth_status", ""),
+            lambda r: r["probably"].pop("truth_status", None),
+            lambda r: r["probably"].__setitem__("truth_status", "PROVED_BY_LEAN"),
+            lambda r: r["formal_grounding"]["kernel_axioms"].__setitem__(
+                "measured_here", True
+            ),
+            lambda r: r["formal_grounding"]["kernel_axioms"].__setitem__(
+                "value", "KERNEL_CLEAN"
+            ),
+        ):
+            tampered = copy.deepcopy(base)
+            mutator(tampered)
+            with self.assertRaises(ValueError):
+                E.validate_economy_receipt_epistemics(tampered)
+
+    def test_cli_duplicate_keys_symlink_out_and_nul_forecast_path(self):
+        # parse_forecast_exposures must return typed absence on NUL byte path
+        bad_fc = E.parse_forecast_exposures("bad\x00path")
+        self.assertFalse(bad_fc["present"])
+        self.assertTrue(str(bad_fc["absence"]).startswith("forecast_table_invalid_path:"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # --check-file rejects duplicate JSON keys even if final key is valid
+            dup_path = os.path.join(tmp, "dup.json")
+            base = E.build_economy_worldsense_receipt(
+                skip_census=True, price_samples=20, scoring_pairs=10, kelly_competitors=20
+            )
+            raw = json.dumps(base)
+            # Inject duplicate "claim_tier" key before the honest one
+            tampered_raw = raw.replace(
+                '"claim_tier": "NUMERICAL_OBSERVATION"',
+                '"claim_tier": "THEOREM", "claim_tier": "NUMERICAL_OBSERVATION"',
+                1,
+            )
+            with open(dup_path, "w", encoding="utf-8") as fh:
+                fh.write(tampered_raw)
+            self.assertEqual(E.main(["--check-file", dup_path]), 1)
+            self.assertEqual(E.main(["--check-file", ""]), 1)
+
+            # --out refuses symlink target and empty string without clobbering victim
+            victim = os.path.join(tmp, "victim.txt")
+            with open(victim, "w", encoding="utf-8") as fh:
+                fh.write("untouched\n")
+            sym_out = os.path.join(tmp, "receipt.json")
+            os.symlink(victim, sym_out)
+            for bad_out in (sym_out, tmp, ""):
+                rc = E.main([
+                    "--skip-census", "--price-samples", "20", "--scoring-pairs", "10",
+                    "--kelly-competitors", "20", "--out", bad_out,
+                ])
+                self.assertEqual(rc, 2, bad_out)
+            with open(victim, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "untouched\n")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

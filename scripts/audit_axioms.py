@@ -311,6 +311,13 @@ def _strip_segment(text, start, stop_at_rbrace=False):
             spans.append((i, end))
             i = end
             continue
+        if ch == "«":
+            close = text.find("»", i + 1)
+            if close != -1 and "\n" not in text[i + 1:close]:
+                i = close + 1
+                continue
+            i += 1
+            continue
         if ch == "r" and (i == 0 or not _is_ident_char(text[i - 1])):
             j = i + 1
             while j < n and text[j] == "#":
@@ -323,6 +330,8 @@ def _strip_segment(text, start, stop_at_rbrace=False):
                     spans.append((i, end))
                     i = end
                     continue
+                i = j + 1
+                continue
         if ch == "#":
             j = i
             while j < n and text[j] == "#":
@@ -335,6 +344,8 @@ def _strip_segment(text, start, stop_at_rbrace=False):
                     spans.append((i, end))
                     i = end
                     continue
+                i = j + 2
+                continue
             if hashes and j < n and text[j] == '"':
                 close = _find_raw_string_end(text, j + 1, "#" * hashes)
                 if close != -1:
@@ -342,6 +353,8 @@ def _strip_segment(text, start, stop_at_rbrace=False):
                     spans.append((i, end))
                     i = end
                     continue
+                i = j + 1
+                continue
             i += 1
             continue
         if ch == '"':
@@ -510,7 +523,7 @@ class FileScan(object):
         self.extern = 0
 
 
-_MOD_RE = re.compile(r"^(%s)\s+" % "|".join(MODIFIERS))
+_MOD_RE = re.compile(r"^(%s)(?:\s+|$)" % "|".join(MODIFIERS))
 _KIND_RE = re.compile(r"^(%s)\b\s*" % "|".join(DECL_KINDS))
 _NS_RE = re.compile(r"^namespace\s+(\S+)\s*$")
 _SECTION_RE = re.compile(r"^section(?:\s+(\S+))?\s*$")
@@ -518,7 +531,7 @@ _END_RE = re.compile(r"^end(?:\s+(\S+))?\s*$")
 _ASSIGN_BODY_RE = re.compile(r":=\s*(\S+)")
 _ATTR_EXTERN_RE = re.compile(r"\b(?:extern|implemented_by)\b")
 _DECIDE_NATIVE_RE = re.compile(
-    r"(?<![A-Za-z0-9_'.])decide(?:\s+[+-][A-Za-z_][A-Za-z0-9_]*)*\s+\+native(?![A-Za-z0-9_'])"
+    r"(?<![A-Za-z0-9_'.])(?:_root_\.)?decide(?:\s+[+-][A-Za-z_][A-Za-z0-9_]*)*\s+\+native(?![A-Za-z0-9_'])"
 )
 _SIG_ABORT_RE = re.compile(
     r"^(?:import|open|variable|universe|set_option|attribute|mutual|end|namespace|section|#)\b"
@@ -651,6 +664,10 @@ def scan_source(rel, raw):
             in_proof_sig = False
             sig_delim_depth = 0
             continue
+        if not head:
+            if mods:
+                pending_mods = mods
+            continue
         m = _NS_RE.match(head)
         if m:
             in_proof_sig = False
@@ -717,6 +734,9 @@ def scan_source(rel, raw):
                     in_proof_sig = False
                     sig_delim_depth = 0
                     pending_body = _check_assign_placeholder(scan, body[assign_idx:], line_no)
+    for m in _DECIDE_NATIVE_RE.finditer(code):
+        scan.native_decide.append(code.count("\n", 0, m.start()) + 1)
+    scan.native_decide.sort()
     return scan, code
 
 
@@ -732,8 +752,6 @@ def _collect_bans(scan, body, line_no):
         # `native_decide`, and `sorry` cannot match inside `sorryAx`
         for _col in token_hits(body, word):
             getattr(scan, bucket).append(line_no)
-    for _m in _DECIDE_NATIVE_RE.finditer(body):
-        scan.native_decide.append(line_no)
     if body.startswith("#print axioms"):
         scan.print_axioms += 1
 
@@ -2035,6 +2053,42 @@ class SlotRefused(RuntimeError):
     """
 
 
+def _clean_subprocess_env():
+    """Strip GIT_* overrides so child lake/slot processes never read outer git state."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def _atomic_write_text(path, content, *, refuse_symlink=True):
+    """Write UTF-8 text atomically without following a symlink at `path`."""
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        raise ValueError("invalid output path: %r" % (path,))
+    abs_path = os.path.abspath(path)
+    if refuse_symlink and os.path.islink(abs_path):
+        raise OSError("refusing to write through symlink: %s" % abs_path)
+    if os.path.isdir(abs_path):
+        raise OSError("refusing to write to directory: %s" % abs_path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".audit-axioms-", suffix=".tmp", dir=parent or "."
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if refuse_symlink and os.path.islink(abs_path):
+            raise OSError("refusing to write through symlink: %s" % abs_path)
+        os.replace(tmp_path, abs_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 class BuildSlot:
     """A lease on `lean-build-slot.py`, taken per probe batch.
 
@@ -2053,7 +2107,10 @@ class BuildSlot:
     def __init__(self, root, wait=None, log=None, script=None, locks_dir=None,
                  pid=None, enabled=True):
         self.root = root
-        self.wait = int(SLOT_WAIT if wait is None else wait)
+        raw_wait = SLOT_WAIT if wait is None else wait
+        if isinstance(raw_wait, bool) or not isinstance(raw_wait, int) or raw_wait < 0:
+            raise SlotRefused("slot_wait must be an integer >= 0, got %r" % (wait,))
+        self.wait = raw_wait
         self.log = log or (lambda msg: None)
         self.script = script or SLOT_SCRIPT
         self.locks_dir = locks_dir or os.environ.get(LOCKS_DIR_ENV) or DEFAULT_LOCKS_DIR
@@ -2092,7 +2149,8 @@ class BuildSlot:
                "--project", self.root, "--wait", str(self.wait), "--pid", str(self.pid)]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  timeout=self.wait + 120)
+                                  timeout=self.wait + 120,
+                                  env=_clean_subprocess_env())
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SlotRefused("cannot run %s: %s" % (self.script, exc))
         out = (proc.stdout or "").strip().splitlines()
@@ -2114,7 +2172,8 @@ class BuildSlot:
         cmd = [sys.executable, self.script, "release", "--dir", self.locks_dir,
                "--pid", str(self.pid)]
         try:
-            subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                           env=_clean_subprocess_env())
         except (OSError, subprocess.TimeoutExpired):
             # The lease is reclaimable by proof-of-death, so this is pressure,
             # not a leak: the next acquirer sees our pid gone and takes it.
@@ -2159,6 +2218,16 @@ def run_kernel_audit(root, names, batch=80, timeout=None, log=None, lake=None,
     status.setdefault("lost", [])
     status.setdefault("walls", [])
     status.setdefault("splits", 0)
+    if isinstance(batch, bool) or not isinstance(batch, int) or batch < 1:
+        raise RuntimeError("batch must be an integer >= 1, got %r" % (batch,))
+    if timeout is not None and (
+        isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1
+    ):
+        raise RuntimeError("timeout must be an integer >= 1s, got %r" % (timeout,))
+    if slot_wait is not None and (
+        isinstance(slot_wait, bool) or not isinstance(slot_wait, int) or slot_wait < 0
+    ):
+        raise RuntimeError("slot_wait must be an integer >= 0s, got %r" % (slot_wait,))
     lake = lake or shutil.which("lake")
     if not lake:
         raise RuntimeError("lake not on PATH")
@@ -2195,7 +2264,8 @@ def run_kernel_audit(root, names, batch=80, timeout=None, log=None, lake=None,
                        ", split depth %d" % depth if depth else ""))
                 try:
                     proc = subprocess.run(argv, cwd=root, capture_output=True,
-                                          text=True, timeout=bound + 60)
+                                          text=True, timeout=bound + 60,
+                                          env=_clean_subprocess_env())
                 except subprocess.TimeoutExpired:
                     walled = "probe batch #%d timed out in the harness after %ds" \
                              % (seq, bound + 60)
@@ -2203,7 +2273,7 @@ def run_kernel_audit(root, names, batch=80, timeout=None, log=None, lake=None,
                 except OSError as exc:
                     raise RuntimeError("cannot run %s: %s" % (argv[0], exc))
                 else:
-                    if proc.returncode in (124, 137):
+                    if proc.returncode in (124, 137, 143) or proc.returncode < 0:
                         walled = "probe batch #%d hit its %ds wall bound (rc=%d)" \
                                  % (seq, bound, proc.returncode)
                         tail = (proc.stdout + proc.stderr).strip()[:200]
@@ -2216,6 +2286,11 @@ def run_kernel_audit(root, names, batch=80, timeout=None, log=None, lake=None,
                     if not out and not unk:
                         notes.append(
                             "probe batch #%d produced no axiom profile (rc=%d): %s"
+                            % (seq, proc.returncode,
+                               (proc.stdout + proc.stderr).strip()[:200]))
+                    elif proc.returncode != 0 and not unk and not errs:
+                        notes.append(
+                            "probe batch #%d exited rc=%d despite printing axiom lines: %s"
                             % (seq, proc.returncode,
                                (proc.stdout + proc.stderr).strip()[:200]))
             if walled is not None:
@@ -2352,12 +2427,8 @@ def emit_json(path, root, c, report):
         "clean": (not report["violations"]) and not report.get("kernel_lost"),
         "exit_code": report["rc"],
     }
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2, sort_keys=True)
-        fh.write("\n")
+    serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    _atomic_write_text(path, serialized, refuse_symlink=True)
 
 
 def print_census_block(root):
@@ -2383,6 +2454,8 @@ def write_census_block(root):
     corpus, so a stale claim is a red build instead of a quiet lie.
     """
     path = os.path.join(root, "README.md")
+    if os.path.islink(path):
+        raise SystemExit("README.md in %s is a symlink — refusing to write through it" % root)
     if not os.path.isfile(path):
         raise SystemExit("README.md not found in %s — refusing to invent its structure" % root)
     with open(path, "r", encoding="utf-8") as fh:
@@ -2398,8 +2471,7 @@ def write_census_block(root):
     block = print_census_block(root)
     lo, hi = span
     new_text = text[:lo] + block + text[hi:]
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(new_text)
+    _atomic_write_text(path, new_text, refuse_symlink=True)
     return block
 
 
@@ -2433,20 +2505,47 @@ def main(argv=None):
                     help="refresh the census block in README.md in place and exit")
     args = ap.parse_args(argv)
 
+    if not args.root or "\x00" in args.root:
+        print("audit_axioms: invalid --root path", file=sys.stderr)
+        return 2
     root = os.path.abspath(args.root)
+    if not os.path.isdir(root):
+        print("audit_axioms: --root is not a directory: %s" % root, file=sys.stderr)
+        return 2
+    if args.batch < 1:
+        print("audit_axioms: --batch must be >= 1, got %d" % args.batch, file=sys.stderr)
+        return 2
+    if args.timeout is not None and args.timeout < 1:
+        print("audit_axioms: --timeout must be >= 1s, got %d" % args.timeout, file=sys.stderr)
+        return 2
+    if args.slot_wait is not None and args.slot_wait < 0:
+        print("audit_axioms: --slot-wait must be >= 0s, got %d" % args.slot_wait, file=sys.stderr)
+        return 2
     if args.print_census:
-        print(print_census_block(root))
+        try:
+            print(print_census_block(root))
+        except OSError as exc:
+            print("audit_axioms: cannot print census: %s" % exc, file=sys.stderr)
+            return 2
         return 0
     if args.write_census:
-        print(write_census_block(root))
+        try:
+            print(write_census_block(root))
+        except OSError as exc:
+            print("audit_axioms: cannot write census: %s" % exc, file=sys.stderr)
+            return 2
         return 0
 
     log = (lambda msg: None) if args.quiet else print
-    rc, c, report = evaluate(
-        root, verify_kernel=args.verify_kernel, skip_readme=args.skip_readme,
-        skip_ci=args.skip_ci, skip_guide=args.skip_guide,
-        batch=args.batch, timeout=args.timeout,
-        lake=args.lake, log=log, slot_wait=args.slot_wait, use_slot=args.use_slot)
+    try:
+        rc, c, report = evaluate(
+            root, verify_kernel=args.verify_kernel, skip_readme=args.skip_readme,
+            skip_ci=args.skip_ci, skip_guide=args.skip_guide,
+            batch=args.batch, timeout=args.timeout,
+            lake=args.lake, log=log, slot_wait=args.slot_wait, use_slot=args.use_slot)
+    except (OSError, ValueError) as exc:
+        print("audit_axioms: gate cannot run: %s" % exc, file=sys.stderr)
+        return 2
     counts = c["counts"]
     if not args.quiet:
         log("economy axiom gate — %s" % root)
@@ -2459,8 +2558,13 @@ def main(argv=None):
             seen = sorted({ax for v in report["found"].values() for ax in v})
             log("  kernel verified %d declarations, axioms seen: %s"
                 % (len(report["found"]), ", ".join(seen) or "(none)"))
-    if args.json_out:
-        emit_json(args.json_out, root, c, report)
+    if args.json_out is not None:
+        try:
+            emit_json(args.json_out, root, c, report)
+        except (OSError, ValueError) as exc:
+            print("audit_axioms: cannot write --json %s: %s" % (args.json_out, exc),
+                  file=sys.stderr)
+            return 2
     if rc == 0:
         if args.verify_kernel:
             print("CLEAN: 0 sorry, 0 native_decide, 0 user axioms; kernel verified every "
