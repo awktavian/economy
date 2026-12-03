@@ -616,5 +616,186 @@ class CliTests(unittest.TestCase):
             os.unlink(path)
 
 
+class ScaleInvarianceAndBoundaryTests(unittest.TestCase):
+    """Pin multi-scale equilibrium convergence, parser isolation, and envelope guards."""
+
+    def test_tiny_endowment_scale_converges_without_false_zero(self):
+        # Under unscaled norm_z < 1e-13, omega ~ 1e-14 immediately returned
+        # converged=True at arbitrary initial prices with >0.1 price error.
+        ex = E.CobbDouglasExchange(
+            alpha=[[0.7, 0.3], [0.2, 0.8]],
+            omega=[[1e-14, 3e-14], [4e-14, 2e-14]],
+            goods=["g0", "g1"],
+            consumers=["c0", "c1"],
+        )
+        rep = E.solve_equilibrium(ex, E.SplitMix64(42), price_samples=200)
+        self.assertTrue(rep.tatonnement_converged)
+        self.assertGreater(rep.tatonnement_iterations, 0)
+        self.assertLess(rep.max_rel_excess_demand, E.TATONNEMENT_TOL)
+        self.assertLess(rep.path_agreement, E.TATONNEMENT_TOL)
+        self.assertLess(rep.budget_exhaustion_max, E.IDENTITY_TOL)
+        self.assertLess(rep.mrs_price_ratio_max, E.IDENTITY_TOL)
+
+    def test_large_endowment_scale_converges_without_ulp_stall(self):
+        # Under unscaled additive tatonnement, omega ~ 1e9 stalled above 1e-13
+        # due to float64 ULP floor (~1e-7) and blew up absolute budget residuals.
+        ex = E.CobbDouglasExchange(
+            alpha=[[0.6, 0.25, 0.15], [0.2, 0.5, 0.3]],
+            omega=[[2e9, 5e9, 1e9], [3e9, 1e9, 4e9]],
+        )
+        rep = E.solve_equilibrium(ex, E.SplitMix64(99), price_samples=200)
+        self.assertTrue(rep.tatonnement_converged)
+        self.assertLess(rep.max_rel_excess_demand, E.TATONNEMENT_TOL)
+        self.assertLess(rep.path_agreement, E.TATONNEMENT_TOL)
+        self.assertLess(rep.budget_exhaustion_max, E.IDENTITY_TOL)
+        self.assertLess(rep.mrs_price_ratio_max, E.IDENTITY_TOL)
+
+    def test_heterogeneous_twenty_decade_good_scales_converge(self):
+        ex = E.CobbDouglasExchange(
+            alpha=[
+                [0.4, 0.3, 0.2, 0.1],
+                [0.1, 0.4, 0.3, 0.2],
+                [0.25, 0.15, 0.25, 0.35],
+            ],
+            omega=[
+                [1e-10, 2e-3, 3e4, 4e10],
+                [3e-10, 1e-3, 2e4, 1e10],
+                [2e-10, 4e-3, 1e4, 2e10],
+            ],
+        )
+        rep = E.solve_equilibrium(ex, E.SplitMix64(20261202), price_samples=200)
+        self.assertTrue(rep.tatonnement_converged)
+        self.assertLess(rep.max_rel_excess_demand, E.TATONNEMENT_TOL)
+        self.assertLess(rep.path_agreement, E.TATONNEMENT_TOL)
+        self.assertLess(rep.budget_exhaustion_max, E.IDENTITY_TOL)
+        self.assertLess(rep.mrs_price_ratio_max, E.IDENTITY_TOL)
+
+    def test_tatonnement_zero_iterations_at_exact_equilibrium_and_param_guards(self):
+        ex = E.CobbDouglasExchange(alpha=[[0.5, 0.5], [0.5, 0.5]],
+                                   omega=[[1.0, 2.0], [3.0, 2.0]])
+        p_star, _ = E._perron_fixed_point(ex)
+        p_tat, iters, conv = E._tatonnement(ex, p_star)
+        self.assertTrue(conv)
+        self.assertEqual(iters, 0)
+        self.assertLess(max(abs(a - b) for a, b in zip(p_star, p_tat)), 1e-15)
+        for bad_kwargs in (
+            {"tau": 0.0},
+            {"tau": -0.1},
+            {"tau": 0.9},
+            {"tau": True},
+            {"tol": 0.0},
+            {"tol": -1e-9},
+            {"max_steps": 0},
+        ):
+            with self.assertRaises(E.NumericalEconomyError):
+                E._tatonnement(ex, [0.5, 0.5], **bad_kwargs)  # type: ignore[arg-type]
+        for bad_p0 in ([0.0, 1.0], [-0.2, 1.2], [1.0], [1.0, 2.0, 3.0]):
+            with self.assertRaises(E.NumericalEconomyError):
+                E._tatonnement(ex, bad_p0)
+
+    def test_exchange_labels_and_type_guards(self):
+        # Bare str "ab" has len == 2 and previously split into ("a", "b").
+        for bad_labels in ("ab", b"ab", ["", "g1"], ["  ", "g1"], [1, 2]):
+            with self.assertRaises(E.NumericalEconomyError):
+                E.CobbDouglasExchange(
+                    alpha=[[0.5, 0.5]],
+                    omega=[[1.0, 1.0]],
+                    goods=bad_labels,  # type: ignore[arg-type]
+                )
+        ex = E.CobbDouglasExchange(
+            alpha=[[0.6, 0.4]],
+            omega=[[1.0, 2.0]],
+            goods=["x", "y"],
+            consumers=["alice"],
+        )
+        self.assertIsInstance(hash(ex), int)
+        with self.assertRaises(E.NumericalEconomyError):
+            E.income("not_an_exchange", [0.5, 0.5], 0)  # type: ignore[arg-type]
+        with self.assertRaises(E.NumericalEconomyError):
+            E.solve_equilibrium(ex, "not_an_rng")  # type: ignore[arg-type]
+        with self.assertRaises(E.NumericalEconomyError):
+            E.verify_scoring_rules("not_an_rng")  # type: ignore[arg-type]
+        with self.assertRaises(E.NumericalEconomyError):
+            E.kelly_bernoulli("not_an_rng", win_prob=0.6, odds=1.0)  # type: ignore[arg-type]
+        with self.assertRaises(E.NumericalEconomyError):
+            E.kelly_portfolio(
+                "not_an_rng",  # type: ignore[arg-type]
+                risk_free=1.02, up=1.3, down=0.8, prob_up=0.6,
+            )
+
+    def test_forecast_parser_resets_column_across_tables_and_preserves_empty_cells(self):
+        md = (
+            "## calAlpha\n"
+            "| t | exposure |\n"
+            "|---|---|\n"
+            "| 6 | 0.25 |\n"
+            "\n"
+            "Summary table without exposure:\n"
+            "| t | gdp |\n"
+            "|---|---|\n"
+            "| 12 | 0.99 |\n"
+            "\n"
+            "## calBeta\n"
+            "| t | note | exposure |\n"
+            "|---|---|---|\n"
+            "| | | |\n"
+            "| 6 | | 0.50 |\n"
+            "|  | 0.75 | 0.80 |\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fc_dir = os.path.join(tmp, "forecasts")
+            os.makedirs(fc_dir)
+            with open(os.path.join(fc_dir, "forecast_table.md"), "w", encoding="utf-8") as fh:
+                fh.write(md)
+            parsed = E.parse_forecast_exposures(tmp)
+        self.assertTrue(parsed["present"])
+        self.assertEqual(parsed["calibration_horizons"]["calAlpha"], [6])
+        self.assertEqual(parsed["calibrations"]["calAlpha"], [0.25])
+        self.assertEqual(parsed["calibration_horizons"]["calBeta"], [6])
+        self.assertEqual(parsed["calibrations"]["calBeta"], [0.50])
+
+    def test_signed_zero_digest_invariance_and_nonfinite_quantize_refusal(self):
+        self.assertEqual(E._digest({"v": -0.0, "xs": [-0.0, 1e-320 * -0.0]}),
+                         E._digest({"v": 0.0, "xs": [0.0, 0.0]}))
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                E._quantize({"bad": bad})
+
+    def test_nested_probably_provably_and_invariant_consistency_rejected(self):
+        base = E.build_economy_worldsense_receipt(
+            skip_census=True, price_samples=50, scoring_pairs=20, kelly_competitors=50
+        )
+
+        # 1. Inflation hidden inside top-level probably or nested child named 'probably'
+        for mutator in (
+            lambda r: r["probably"].__setitem__(
+                "nested", {"epistemic_tier": "THEOREM"}
+            ),
+            lambda r: r["probably"].__setitem__("nan_val", float("nan")),
+            lambda r: r["kelly"].__setitem__(
+                "probably", {"deductive_proof": True}
+            ),
+            lambda r: r["arrow_debreu"].__setitem__(
+                "provably", {"theorem": "ArrowDebreu"}
+            ),
+            lambda r: r["kelly"].__setitem__("layer", "PROVABLY"),
+            lambda r: r["kelly"].__setitem__("schema", "z8.theorem/1"),
+            lambda r: r.__setitem__("invariants_verified", {}),
+            lambda r: r["invariants_verified"].__setitem__(
+                "walras_law_scale_invariant", 1  # int, not bool
+            ),
+            lambda r: (
+                r["invariants_verified"].__setitem__(
+                    "walras_law_scale_invariant", False
+                ),
+                r.__setitem__("all_invariants_verified", True),
+            ),
+        ):
+            tampered = copy.deepcopy(base)
+            mutator(tampered)
+            with self.assertRaises(ValueError):
+                E.validate_economy_receipt_epistemics(tampered)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

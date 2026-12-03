@@ -41,8 +41,9 @@ What IS verified numerically (each with a measured residual)
      * a **competitive equilibrium** ``p*`` with ``||z(p*)||_inf < 1e-10``, found by
        TWO independent code paths that must agree: a normalized fixed-point /
        Perron iteration ``p <- normalise(M p)`` on ``M = diag(Omega)^-1 A``, and a
-       damped additive Walrasian tatonnement ``p_j <- p_j + tau z_j(p)`` projected
-       to the simplex with a backtracking step;
+       damped multiplicative Walrasian tatonnement
+       ``p_j <- normalise(p_j (1 + tau z_j(p) / Omega_j))`` with monotone
+       backtracking on the scale-free relative excess demand;
      * the **first welfare theorem** witness: every consumer exhausts their budget
        and every consumer's marginal rate of substitution equals the common price
        ratio ``p_j / p_k``, so no further mutually-gainsome trade exists (an
@@ -433,6 +434,12 @@ class SplitMix64:
         return normalise(raw)
 
 
+def _require_rng(rng: object) -> SplitMix64:
+    if not isinstance(rng, SplitMix64):
+        raise NumericalEconomyError("rng_must_be_SplitMix64")
+    return rng
+
+
 # ---------------------------------------------------------------------------
 # 1. Arrow-Debreu Cobb-Douglas exchange equilibrium
 # ---------------------------------------------------------------------------
@@ -480,12 +487,24 @@ class CobbDouglasExchange:
                 raise NumericalEconomyError("exchange_ragged_omega")
             if any(v <= 0.0 for v in row):
                 raise NumericalEconomyError("exchange_endowment_not_strictly_positive")
-        if self.goods and len(self.goods) != n:
+        if isinstance(self.goods, (str, bytes)) or not isinstance(self.goods, Sequence):
+            raise NumericalEconomyError("exchange_goods_labels_not_a_sequence")
+        if isinstance(self.consumers, (str, bytes)) or not isinstance(self.consumers, Sequence):
+            raise NumericalEconomyError("exchange_consumers_labels_not_a_sequence")
+        goods_t = tuple(self.goods)
+        consumers_t = tuple(self.consumers)
+        if any(not isinstance(lbl, str) or not lbl.strip() for lbl in goods_t):
+            raise NumericalEconomyError("exchange_goods_labels_must_be_nonempty_str")
+        if any(not isinstance(lbl, str) or not lbl.strip() for lbl in consumers_t):
+            raise NumericalEconomyError("exchange_consumers_labels_must_be_nonempty_str")
+        if goods_t and len(goods_t) != n:
             raise NumericalEconomyError("exchange_goods_label_length_mismatch")
-        if self.consumers and len(self.consumers) != len(a):
+        if consumers_t and len(consumers_t) != len(a):
             raise NumericalEconomyError("exchange_consumers_label_length_mismatch")
         object.__setattr__(self, "alpha", tuple(tuple(r) for r in a))
         object.__setattr__(self, "omega", tuple(tuple(r) for r in w))
+        object.__setattr__(self, "goods", goods_t)
+        object.__setattr__(self, "consumers", consumers_t)
 
     @property
     def n_consumers(self) -> int:
@@ -522,17 +541,24 @@ class CobbDouglasExchange:
         }
 
 
+def _require_exchange(exchange: object) -> CobbDouglasExchange:
+    if not isinstance(exchange, CobbDouglasExchange):
+        raise NumericalEconomyError("exchange_must_be_CobbDouglasExchange")
+    return exchange
+
+
 def income(exchange: CobbDouglasExchange, prices: Sequence[float], i: int) -> float:
     """Consumer ``i``'s budget ``p . omega_i``."""
+    ex = _require_exchange(exchange)
     idx = _require_int(i, "income.consumer", minimum=0)
-    if idx >= exchange.n_consumers:
+    if idx >= ex.n_consumers:
         raise NumericalEconomyError("income_consumer_out_of_range")
     p = _coerce_finite_floats(prices, "prices")
-    if len(p) != exchange.n_goods:
+    if len(p) != ex.n_goods:
         raise NumericalEconomyError("income_price_length_mismatch")
     if any(v <= 0.0 for v in p):
         raise NumericalEconomyError("income_price_not_positive")
-    return dot(p, exchange.omega[idx])
+    return dot(p, ex.omega[idx])
 
 
 def marshallian_demand(exchange: CobbDouglasExchange, prices: Sequence[float]
@@ -542,37 +568,40 @@ def marshallian_demand(exchange: CobbDouglasExchange, prices: Sequence[float]
     Positive prices are required: ``p_j`` divides, so a non-positive price is a
     modelling error, not a large number.
     """
+    ex = _require_exchange(exchange)
     p = _coerce_finite_floats(prices, "prices")
-    if len(p) != exchange.n_goods:
+    if len(p) != ex.n_goods:
         raise NumericalEconomyError("demand_price_length_mismatch")
     if any(v <= 0.0 for v in p):
         raise NumericalEconomyError("demand_price_not_positive")
     rows: list[tuple[float, ...]] = []
-    for i in range(exchange.n_consumers):
-        inc = dot(p, exchange.omega[i])
-        rows.append(tuple(exchange.alpha[i][j] * inc / p[j] for j in range(exchange.n_goods)))
+    for i in range(ex.n_consumers):
+        inc = dot(p, ex.omega[i])
+        rows.append(tuple(ex.alpha[i][j] * inc / p[j] for j in range(ex.n_goods)))
     return tuple(rows)
 
 
 def excess_demand(exchange: CobbDouglasExchange, prices: Sequence[float]
                   ) -> tuple[float, ...]:
     """Aggregate excess demand ``z_j(p) = sum_i x_ij(p) - Omega_j``."""
+    ex = _require_exchange(exchange)
     p = _coerce_finite_floats(prices, "prices")
-    demand = marshallian_demand(exchange, p)
-    omega = exchange.aggregate_endowment()
+    demand = marshallian_demand(ex, p)
+    omega = ex.aggregate_endowment()
     return tuple(
-        math.fsum(demand[i][j] for i in range(exchange.n_consumers)) - omega[j]
-        for j in range(exchange.n_goods)
+        math.fsum(demand[i][j] for i in range(ex.n_consumers)) - omega[j]
+        for j in range(ex.n_goods)
     )
 
 
 def walras_residual(exchange: CobbDouglasExchange, prices: Sequence[float]
                     ) -> dict[str, float]:
     """Absolute and scale-invariant residuals of ``p . z(p) = 0``."""
+    ex = _require_exchange(exchange)
     p = _coerce_finite_floats(prices, "prices")
-    z = excess_demand(exchange, p)
+    z = excess_demand(ex, p)
     pdz = dot(p, z)
-    value = dot(p, exchange.aggregate_endowment())
+    value = dot(p, ex.aggregate_endowment())
     return {
         "abs_p_dot_z": abs(pdz),
         "rel_p_dot_z": abs(pdz) / value if value > 0.0 else math.inf,
@@ -585,62 +614,94 @@ def _perron_fixed_point(exchange: CobbDouglasExchange) -> tuple[list[float], int
     ``M = diag(Omega)^-1 A`` is strictly positive when endowments and shares are,
     so Perron-Frobenius gives a unique positive eigenvector for the dominant
     eigenvalue, which is exactly the equilibrium price vector. Iteration converges
-    geometrically; we drive the fixed-point residual below ``IDENTITY_TOL``.
+    geometrically; we terminate only when both the simplex step and the relative
+    excess demand ``max_j |z_j(p) / Omega_j|`` reach machine precision.
     """
-    n = exchange.n_goods
-    a = exchange.matrix_a()
-    omega = exchange.aggregate_endowment()
+    ex = _require_exchange(exchange)
+    n = ex.n_goods
+    a = ex.matrix_a()
+    omega = ex.aggregate_endowment()
     m = [[a[j][k] / omega[j] for k in range(n)] for j in range(n)]
     p = [1.0 / n] * n
     iterations = 0
     for iterations in range(1, 200001):
         q = [math.fsum(m[j][k] * p[k] for k in range(n)) for j in range(n)]
         pn = list(normalise(q))
-        if max(abs(pn[k] - p[k]) for k in range(n)) < 1e-16:
-            p = pn
-            break
+        step_err = max(abs(pn[k] - p[k]) for k in range(n))
         p = pn
+        if step_err < 1e-16:
+            z = excess_demand(ex, p)
+            if max(abs(z[j]) / omega[j] for j in range(n)) < IDENTITY_TOL:
+                break
     return p, iterations
 
 
 def _tatonnement(exchange: CobbDouglasExchange, p0: Sequence[float], *,
-                 tau: float = 5e-3, tol: float = 1e-13, max_steps: int = 200000,
+                 tau: float = 0.5, tol: float = 1e-13, max_steps: int = 200000,
                  ) -> tuple[list[float], int, bool]:
-    """Damped additive Walrasian tatonnement projected to the simplex.
+    """Damped multiplicative Walrasian tatonnement projected to the simplex.
 
-    ``p_j <- p_j + tau z_j(p)``, renormalised. A backtracking line search halves
-    ``tau`` whenever a trial step raises the excess-demand norm or drives a price
-    non-positive, which keeps the trajectory on the positive simplex and makes the
-    convergence monotone for this gross-substitutes (Cobb-Douglas) economy.
+    ``p_j <- normalise(p_j * (1 + tau * z_j(p) / Omega_j))`` with ``0 < tau <= 0.75``.
+    By 0-homogeneity of Marshallian demand and strict gross substitutes, the
+    scale-free relative excess-demand norm ``max_j |z_j(p) / Omega_j|`` is a
+    strict Lyapunov function across arbitrary good units and endowment scales.
+    A strict monotone backtracking line search halves ``tau`` whenever a trial
+    step fails to strictly decrease the Lyapunov norm or would drive a price
+    non-positive, never clamping prices or accepting non-decreasing steps.
     """
-    p = list(normalise(p0))
+    ex = _require_exchange(exchange)
+    step = _require_scalar(tau, "tatonnement_tau")
+    stop_tol = _require_scalar(tol, "tatonnement_tol")
+    limit = _require_int(max_steps, "tatonnement_max_steps", minimum=1)
+    if not 0.0 < step <= 0.75:
+        raise NumericalEconomyError("tatonnement_tau_out_of_range")
+    if not stop_tol > 0.0:
+        raise NumericalEconomyError("tatonnement_tol_must_be_positive")
+    init = _coerce_finite_floats(p0, "tatonnement.p0")
+    if len(init) != ex.n_goods:
+        raise NumericalEconomyError("tatonnement_p0_length_mismatch")
+    if any(v <= 0.0 for v in init):
+        raise NumericalEconomyError("tatonnement_p0_not_positive")
 
-    def norm_z(vec: Sequence[float]) -> float:
-        return max(abs(x) for x in excess_demand(exchange, vec))
+    p = list(normalise(init))
+    omega = ex.aggregate_endowment()
+    n = ex.n_goods
 
-    step = float(tau)
-    current = norm_z(p)
-    it = 0
-    for it in range(1, max_steps + 1):
-        if current < tol:
-            return p, it, True
-        z = excess_demand(exchange, p)
+    def rel_z(vec: Sequence[float]) -> list[float]:
+        z = excess_demand(ex, vec)
+        return [z[j] / omega[j] for j in range(n)]
+
+    rz = rel_z(p)
+    current = max(abs(x) for x in rz)
+    if current < stop_tol:
+        return p, 0, True
+
+    for it in range(1, limit + 1):
         accepted = False
         trial_step = step
-        for _ in range(60):  # bounded backtracking
-            cand = [max(p[j] + trial_step * z[j], 1e-12) for j in range(exchange.n_goods)]
-            cand = list(normalise(cand))
-            cand_norm = norm_z(cand)
-            if cand_norm < current or trial_step < 1e-15:
+        for _ in range(60):  # strict monotone backtracking
+            if any(1.0 + trial_step * rz[j] <= 0.0 for j in range(n)):
+                trial_step *= 0.5
+                continue
+            cand = list(normalise([p[j] * (1.0 + trial_step * rz[j]) for j in range(n)]))
+            if any(v <= 0.0 for v in cand):
+                trial_step *= 0.5
+                continue
+            cand_rz = rel_z(cand)
+            cand_norm = max(abs(x) for x in cand_rz)
+            if cand_norm < current:
                 p = cand
+                rz = cand_rz
                 current = cand_norm
-                step = min(trial_step * 1.2, 0.05)
+                step = min(trial_step * 1.2, 0.75)
                 accepted = True
                 break
             trial_step *= 0.5
         if not accepted:
-            return p, it, False
-    return p, it, current < tol
+            return p, it, current < stop_tol
+        if current < stop_tol:
+            return p, it, True
+    return p, limit, current < stop_tol
 
 
 @dataclass(frozen=True)
@@ -649,6 +710,7 @@ class EquilibriumReport:
     prices_tatonnement: tuple[float, ...]
     excess_demand: tuple[float, ...]
     max_abs_excess_demand: float
+    max_rel_excess_demand: float
     tatonnement_iterations: int
     tatonnement_converged: bool
     fixed_point_iterations: int
@@ -665,6 +727,7 @@ class EquilibriumReport:
             "prices_tatonnement_simplex": list(self.prices_tatonnement),
             "excess_demand_at_equilibrium": list(self.excess_demand),
             "max_abs_excess_demand": self.max_abs_excess_demand,
+            "max_rel_excess_demand": self.max_rel_excess_demand,
             "solver_paths": {
                 "fixed_point_iterations": self.fixed_point_iterations,
                 "tatonnement_iterations": self.tatonnement_iterations,
@@ -686,55 +749,60 @@ class EquilibriumReport:
 def solve_equilibrium(exchange: CobbDouglasExchange, rng: SplitMix64,
                       *, price_samples: int = 20000) -> EquilibriumReport:
     """Solve the equilibrium by two paths and verify the three invariants."""
+    ex = _require_exchange(exchange)
+    gen = _require_rng(rng)
     n_samples = _require_int(price_samples, "price_samples", minimum=1)
-    p_fp, fp_iters = _perron_fixed_point(exchange)
-    z_star = list(excess_demand(exchange, p_fp))
+    p_fp, fp_iters = _perron_fixed_point(ex)
+    omega = ex.aggregate_endowment()
+    z_star = list(excess_demand(ex, p_fp))
     linf = max(abs(x) for x in z_star)
+    rel_linf = max(abs(z_star[j]) / omega[j] for j in range(ex.n_goods))
 
-    # second, independent path: tatonnement from a seeded interior price vector
-    p0 = list(rng.simplex(exchange.n_goods, floor=0.02))
-    p_tat, tat_iters, tat_conv = _tatonnement(exchange, p0)
-    path_agreement = max(abs(p_fp[k] - p_tat[k]) for k in range(exchange.n_goods))
+    # second, independent path: damped multiplicative tatonnement from a seeded interior price vector
+    p0 = list(gen.simplex(ex.n_goods, floor=0.02))
+    p_tat, tat_iters, tat_conv = _tatonnement(ex, p0)
+    path_agreement = max(abs(p_fp[k] - p_tat[k]) for k in range(ex.n_goods))
 
-    # Walras's Law at seeded random prices on the simplex (absolute residual is
-    # scale-free once normalised) plus an explicit price-scaling leg.
+    # Walras's Law at seeded random prices on the simplex plus an explicit price-scaling leg.
     abs_max = 0.0
     rel_max = 0.0
     for _ in range(n_samples):
-        p = list(rng.simplex(exchange.n_goods, floor=1e-6))
-        res = walras_residual(exchange, p)
+        p = list(gen.simplex(ex.n_goods, floor=1e-6))
+        res = walras_residual(ex, p)
         abs_max = max(abs_max, res["abs_p_dot_z"])
         rel_max = max(rel_max, res["rel_p_dot_z"])
-    base = list(rng.simplex(exchange.n_goods, floor=1e-3))
-    scale = 10.0 ** rng.uniform(-4.0, 4.0)
+    base = list(gen.simplex(ex.n_goods, floor=1e-3))
+    scale = 10.0 ** gen.uniform(-4.0, 4.0)
     scaled = [x * scale for x in base]
-    scale_res = walras_residual(exchange, scaled)
-    base_res = walras_residual(exchange, base)
+    scale_res = walras_residual(ex, scaled)
+    base_res = walras_residual(ex, base)
     scale_residual = abs(scale_res["rel_p_dot_z"] - base_res["rel_p_dot_z"])
 
-    # first welfare theorem: budget exhaustion + MRS / price-ratio equalisation.
-    n = exchange.n_goods
+    # first welfare theorem: scale-free relative budget exhaustion + MRS / price-ratio equalisation
+    # evaluated directly on marshallian_demand(ex, p_fp) (never cancelling p_j / p_j inline).
+    n = ex.n_goods
+    demand_star = marshallian_demand(ex, p_fp)
     budget_max = 0.0
-    for i in range(exchange.n_consumers):
-        inc = income(exchange, p_fp, i)
-        spend = math.fsum(p_fp[j] * exchange.alpha[i][j] * inc / p_fp[j] for j in range(n))
-        budget_max = max(budget_max, abs(spend - inc))
     mrs_max = 0.0
-    for i in range(exchange.n_consumers):
-        inc = income(exchange, p_fp, i)
-        x = [exchange.alpha[i][j] * inc / p_fp[j] for j in range(n)]
-        mu = [exchange.alpha[i][j] / x[j] for j in range(n)]  # marginal utility
+    for i in range(ex.n_consumers):
+        inc = income(ex, p_fp, i)
+        spend = dot(p_fp, demand_star[i])
+        budget_max = max(budget_max, abs(spend - inc) / inc)
+        x = demand_star[i]
+        mu = [ex.alpha[i][j] / x[j] for j in range(n)]  # marginal utility up to positive u_i(x_i)
         for j in range(n):
             for k in range(n):
                 if j == k:
                     continue
                 mrs = mu[j] / mu[k]
-                mrs_max = max(mrs_max, abs(mrs - p_fp[j] / p_fp[k]))
+                ratio = p_fp[j] / p_fp[k]
+                mrs_max = max(mrs_max, abs(mrs - ratio) / ratio)
     return EquilibriumReport(
         prices=tuple(p_fp),
         prices_tatonnement=tuple(p_tat),
         excess_demand=tuple(z_star),
         max_abs_excess_demand=linf,
+        max_rel_excess_demand=rel_linf,
         tatonnement_iterations=tat_iters,
         tatonnement_converged=tat_conv,
         fixed_point_iterations=fp_iters,
@@ -855,7 +923,7 @@ def _score_pair(truth: Sequence[float], report: Sequence[float]) -> ScoringProbe
         onehot_expansion_form=b_onehot,
         residual_l2=abs(b_gap - b_l2),
         residual_onehot_expansion=abs(b_gap - b_onehot),
-        propriety_min_gap=b_l2,
+        propriety_min_gap=min(b_gap, b_l2, b_onehot),
     )
 
     l_gap = _log_expected_score(p, p) - _log_expected_score(q, p)
@@ -867,7 +935,7 @@ def _score_pair(truth: Sequence[float], report: Sequence[float]) -> ScoringProbe
         entropy_decomposition_form=l_ent,
         residual_kl=abs(l_gap - l_kl),
         residual_entropy=abs(l_gap - l_ent),
-        propriety_min_gap=l_kl,
+        propriety_min_gap=min(l_gap, l_kl, l_ent),
     )
     return ScoringProbe(truth=p, report=q, brier=brier, log=log)
 
@@ -912,38 +980,65 @@ def verify_scoring_rules(rng: SplitMix64, *, n_pairs: int = 4000,
     for Brier, the Euclidean-squared distance ``||p-q||^2`` and the one-hot-outcome
     expansion ``sum_k p_k (S(p,e_k)-S(q,e_k))``; for Log, ``D_KL(p||q)`` and the
     cross-minus-entropy decomposition. All agree with the definitional expected-score
-    difference to machine precision. Strict propriety (the gap is ``>= 0``) is
-    asserted as the minimum over the competitor reports, never assumed.
+    difference to machine precision. Strict propriety (the gap is ``>= 0``, strictly
+    positive whenever ``p != q``, and ``0`` at ``q = p``) is measured on the actual
+    expected-score gap as well as its closed forms, never tautologically assumed.
     """
+    gen = _require_rng(rng)
     pairs = _require_int(n_pairs, "scoring_pairs", minimum=1)
     sup = _require_int(support, "scoring_support", minimum=1)
     # headline probe is a fixed, human-readable pair so the printed numbers are
-    # stable; the aggregate sweeps random pairs.
+    # stable; the aggregate includes headline, truthful self-reports, and random pairs.
     p = normalise([0.4, 0.25, 0.2, 0.1, 0.05, 0.025, 0.025])
     q = normalise([0.15, 0.15, 0.3, 0.2, 0.1, 0.05, 0.05])
     headline = _score_pair(p, q)
 
-    b_l2 = 0.0
-    b_oh = 0.0
-    l_kl = 0.0
-    l_en = 0.0
-    all_b_nonneg = True
-    all_l_nonneg = True
-    worst_gibbs = 0.0
+    b_l2 = headline.brier.residual_l2
+    b_oh = headline.brier.residual_onehot_expansion
+    l_kl = headline.log.residual_kl
+    l_en = headline.log.residual_entropy
+    all_b_nonneg = (
+        headline.brier.expected_gap > 0.0
+        and headline.brier.onehot_expansion_form > 0.0
+        and headline.brier.l2_squared_form > 0.0
+    )
+    all_l_nonneg = (
+        headline.log.expected_gap > 0.0
+        and headline.log.entropy_decomposition_form > 0.0
+        and headline.log.kl_form > 0.0
+    )
+    worst_gibbs = min(
+        0.0,
+        headline.log.expected_gap,
+        headline.log.kl_form,
+        headline.log.entropy_decomposition_form,
+    )
     for _ in range(pairs):
-        size = 2 + (rng.next_u64() % sup)
-        tp = rng.simplex(size)
-        rq = rng.simplex(size)
+        size = 2 + (gen.next_u64() % sup)
+        tp = gen.simplex(size)
+        rq = gen.simplex(size)
         probe = _score_pair(tp, rq)
-        b_l2 = max(b_l2, probe.brier.residual_l2)
-        b_oh = max(b_oh, probe.brier.residual_onehot_expansion)
-        l_kl = max(l_kl, probe.log.residual_kl)
-        l_en = max(l_en, probe.log.residual_entropy)
-        if probe.brier.l2_squared_form < 0.0:
+        self_probe = _score_pair(tp, tp)
+        b_l2 = max(b_l2, probe.brier.residual_l2, self_probe.brier.residual_l2)
+        b_oh = max(b_oh, probe.brier.residual_onehot_expansion,
+                   self_probe.brier.residual_onehot_expansion)
+        l_kl = max(l_kl, probe.log.residual_kl, self_probe.log.residual_kl)
+        l_en = max(l_en, probe.log.residual_entropy, self_probe.log.residual_entropy)
+        separated = probe.brier.l2_squared_form > 1e-12
+        if (
+            probe.brier.propriety_min_gap < -IDENTITY_TOL
+            or (separated and probe.brier.expected_gap <= 0.0)
+            or abs(self_probe.brier.expected_gap) > IDENTITY_TOL
+        ):
             all_b_nonneg = False
-        if probe.log.kl_form < 0.0:
+        if (
+            probe.log.propriety_min_gap < -IDENTITY_TOL
+            or (separated and probe.log.expected_gap <= 0.0)
+            or abs(self_probe.log.expected_gap) > IDENTITY_TOL
+        ):
             all_l_nonneg = False
-        worst_gibbs = min(worst_gibbs, probe.log.kl_form)
+        worst_gibbs = min(worst_gibbs, probe.log.propriety_min_gap,
+                          self_probe.log.propriety_min_gap)
     return ScoringVerification(
         probe=headline,
         n_pairs=pairs,
@@ -1002,22 +1097,34 @@ def parse_forecast_exposures(root: Path | str | None = None) -> dict[str, Any]:
         if not header.startswith("cal"):
             continue
         exp_col: int | None = None
+        header_cells: list[str] | None = None
+        in_body = False
         horizon_map: dict[int, float] = {}
         for line in lines[1:]:
             stripped = line.strip()
             if not stripped.startswith("|"):
+                exp_col = None
+                header_cells = None
+                in_body = False
                 continue
-            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            body = stripped[1:-1] if stripped.endswith("|") else stripped[1:]
+            cells = [c.strip() for c in body.split("|")]
             if len(cells) < 2:
                 continue
-            if all(re.match(r"^:?-{2,}:?$", c) for c in cells if c):
+            if any(cells) and all(re.match(r"^:?-{2,}:?$", c) for c in cells if c):
+                exp_col = None
+                if header_cells is not None:
+                    for idx, col_name in enumerate(header_cells[1:], start=1):
+                        if "exposure" in col_name.lower():
+                            exp_col = idx
+                            break
+                header_cells = None
+                in_body = True
                 continue
-            if not re.match(r"^\d+$", cells[0]):
-                for idx, col_name in enumerate(cells[1:], start=1):
-                    if "exposure" in col_name.lower():
-                        exp_col = idx
-                        break
+            if not in_body or not re.match(r"^\d+$", cells[0]):
+                header_cells = cells
                 continue
+            header_cells = None
             if exp_col is None or exp_col >= len(cells):
                 continue
             horizon = int(cells[0])
@@ -1114,6 +1221,7 @@ def kelly_bernoulli(rng: SplitMix64, *, win_prob: float, odds: float,
     The first-order residual ``g'(f*)`` and the strict dominance over random
     competitors are measured, not assumed.
     """
+    gen = _require_rng(rng)
     p = _require_scalar(win_prob, "kelly_win_prob")
     b = _require_scalar(odds, "kelly_odds")
     n_comp = _require_int(competitors, "kelly_competitors", minimum=0)
@@ -1151,7 +1259,7 @@ def kelly_bernoulli(rng: SplitMix64, *, win_prob: float, odds: float,
     min_gap = math.inf
     violations = 0
     for _ in range(n_comp):
-        f = rng.uniform(0.0, comp_hi)
+        f = gen.uniform(0.0, comp_hi)
         gap = g_star - g(f)
         min_gap = min(min_gap, gap)
         if gap < -IDENTITY_TOL:
@@ -1214,6 +1322,7 @@ def kelly_portfolio(rng: SplitMix64, *, risk_free: float, up: float, down: float
     The optimum solves ``g'(f) = 0``; ``g'`` is continuous and strictly decreasing
     (``g'' < 0``), so a bisection on it is exact to machine precision.
     """
+    gen = _require_rng(rng)
     rf = _require_scalar(risk_free, "portfolio_risk_free")
     u = _require_scalar(up, "portfolio_up")
     d = _require_scalar(down, "portfolio_down")
@@ -1274,7 +1383,7 @@ def kelly_portfolio(rng: SplitMix64, *, risk_free: float, up: float, down: float
     min_gap = math.inf
     violations = 0
     for _ in range(n_comp):
-        f = rng.uniform(0.0, hi)
+        f = gen.uniform(0.0, hi)
         gap = g_star - g(f)
         min_gap = min(min_gap, gap)
         if gap < -IDENTITY_TOL:
@@ -1393,24 +1502,21 @@ def _numpy_parity(exchange: CobbDouglasExchange, prices: Sequence[float]
     the aggregate demand equals ``alpha @ diag(1/p) @ (omega^T p)`` in matrix
     form. When numpy is absent the leg reports a typed absence; not a pass.
     """
+    ex = _require_exchange(exchange)
+    p_clean = _coerce_finite_floats(prices, "prices")
+    reference = excess_demand(ex, p_clean)
     try:
         import numpy as np  # type: ignore[import-not-found]
     except Exception as exc:  # noqa: BLE001 - absence is a reported state
         return {"state": "absent", "reason": f"{type(exc).__name__}",
                 "max_err": None, "counted_as_pass": False}
-    alpha = np.array(exchange.alpha, dtype=float)
-    omega = np.array(exchange.omega, dtype=float)
-    p = np.array([float(x) for x in prices], dtype=float)
+    alpha = np.array(ex.alpha, dtype=float)
+    omega = np.array(ex.omega, dtype=float)
+    p = np.array(p_clean, dtype=float)
     income_vec = omega @ p
     demand = alpha * income_vec[:, None] / p[None, :]
     agg = demand.sum(axis=0)
-    # Convert to a plain float list at this boundary: the public numerical API is
-    # typed ``Sequence[float]`` and numpy's NDArray is not a Sequence, so an
-    # ndarray here would be a type error in a numpy-stubbed environment. The
-    # arithmetic is identical either way; numpy stays a cross-check, never a
-    # dependency of the helpers.
-    reference = excess_demand(exchange, [float(x) for x in p])
-    omega_agg = np.array(exchange.aggregate_endowment(), dtype=float)
+    omega_agg = np.array(ex.aggregate_endowment(), dtype=float)
     err = float(np.max(np.abs((agg - omega_agg) - np.array(reference))))
     return {"state": "measured", "numpy_version": str(np.__version__),
             "max_err": err, "counted_as_pass": True, "passed": bool(err < IDENTITY_TOL)}
@@ -1501,9 +1607,12 @@ def _quantize(obj: Any) -> Any:
     if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
         return obj
     if isinstance(obj, float):
-        if obj == 0.0 or not math.isfinite(obj):
-            return obj
-        return float(f"{obj:.{DIGEST_SIG}g}")
+        if not math.isfinite(obj):
+            raise ValueError(f"cannot canonicalize non-finite float {obj!r}")
+        if obj == 0.0:
+            return 0.0
+        val = float(f"{obj:.{DIGEST_SIG}g}")
+        return 0.0 if val == 0.0 else val
     if isinstance(obj, dict):
         return {k: _quantize(v) for k, v in cast(dict[str, Any], obj).items()}
     if isinstance(obj, (list, tuple)):
@@ -1645,6 +1754,23 @@ def validate_economy_receipt_epistemics(receipt: dict[str, Any]) -> dict[str, An
                 f"z8_meter.{digest_key} must be a 64-char lowercase hex sha256, "
                 f"got {digest_val!r}")
 
+    inv = receipt.get("invariants_verified")
+    if not isinstance(inv, dict) or not inv:
+        raise ValueError("invariants_verified must be a non-empty dict of booleans")
+    for inv_key, inv_val in inv.items():
+        if not isinstance(inv_key, str) or not inv_key:
+            raise ValueError(f"invariants_verified contains invalid key {inv_key!r}")
+        if not isinstance(inv_val, bool):
+            raise ValueError(
+                f"invariants_verified.{inv_key} must be bool, got {inv_val!r}")
+    all_inv = receipt.get("all_invariants_verified")
+    if not isinstance(all_inv, bool):
+        raise ValueError(
+            f"all_invariants_verified must be bool, got {all_inv!r}")
+    if all_inv is not all(inv.values()):
+        raise ValueError(
+            f"all_invariants_verified={all_inv!r} contradicts invariants_verified")
+
     _reject_inflated_numerical_legs(receipt)
     return receipt
 
@@ -1653,23 +1779,29 @@ def _reject_inflated_numerical_legs(node: Any, path: str = "receipt") -> None:
     """Walk the tree: no numerical leg may wear a deduction's clothes.
 
     Everything here is a numerical observation. The numerical scope is INHERITED
-    BY CHILDREN, so a leg cannot dodge the refusal by omitting a tier field. A
-    ``THEOREM``-shaped claim without a machine-checked ``cited_from`` source, or
-    any ``deductive_proof`` that is not ``False`` where declared, is a tier
-    inflation and raises.
+    BY CHILDREN, so a leg cannot dodge the refusal by omitting a tier field or
+    nesting inside a ``probably`` sub-object. Any ``provably`` block at any depth,
+    any ``THEOREM``-shaped tier/schema/layer/gate claim, or any ``deductive_proof``
+    that is not ``False`` where declared, is a tier inflation and raises.
     """
     if isinstance(node, float):
         if not math.isfinite(node):
             raise ValueError(f"{path} contains non-finite float {node!r}")
         return
     if isinstance(node, dict):
+        if "provably" in node:
+            raise ValueError(
+                f"{path} must not carry a 'provably' block: every quantity here "
+                f"is a numerical observation and the formal Lean surface is cited "
+                f"under formal_grounding, not claimed as a deduction")
         for tier_key in ("epistemic_tier", "claim_tier", "hint_tier"):
             tier = node.get(tier_key)
             if tier not in (None, EPISTEMIC_TIER):
                 raise ValueError(
                     f"{path}.{tier_key} {tier!r} is not the only tier this "
                     f"receipt issues ({EPISTEMIC_TIER!r})")
-        for gate_field in (*BOUNDARY_GATE_TIER_FIELDS, "truth_status"):
+        for gate_field in (*BOUNDARY_GATE_TIER_FIELDS, *CONSUMER_SCHEMA_KEYS,
+                           "truth_status", "layer"):
             gate_val = node.get(gate_field)
             if _has_proof_grade_word(gate_val):
                 raise ValueError(
@@ -1682,8 +1814,6 @@ def _reject_inflated_numerical_legs(node: Any, path: str = "receipt") -> None:
                 f"finite-precision equilibrium / scoring / Kelly computation is "
                 f"not a deduction and must not claim one")
         for key, val in node.items():
-            if key == "probably":
-                continue  # checked above; its literal fields are not legs
             _reject_inflated_numerical_legs(val, f"{path}.{key}")
     elif isinstance(node, (list, tuple)):
         for i, val in enumerate(node):
@@ -1747,7 +1877,10 @@ def build_economy_worldsense_receipt(*, skip_census: bool = False,
         "walras_law_abs_residual_lt_tol": bool(equilibrium.walras_random_abs_max < IDENTITY_TOL),
         "walras_law_scale_invariant": bool(equilibrium.walras_scale_relative_residual < IDENTITY_TOL),
         "equilibrium_excess_demand_converged": bool(
-            equilibrium.max_abs_excess_demand < TATONNEMENT_TOL and equilibrium.tatonnement_converged),
+            equilibrium.max_abs_excess_demand < TATONNEMENT_TOL
+            and equilibrium.max_rel_excess_demand < TATONNEMENT_TOL
+            and equilibrium.tatonnement_converged
+        ),
         "equilibrium_two_solver_paths_agree": bool(equilibrium.path_agreement < TATONNEMENT_TOL),
         "first_welfare_budget_exhaustion": bool(equilibrium.budget_exhaustion_max < IDENTITY_TOL),
         "first_welfare_mrs_price_ratio": bool(equilibrium.mrs_price_ratio_max < IDENTITY_TOL),
@@ -1848,6 +1981,7 @@ def build_economy_worldsense_receipt(*, skip_census: bool = False,
             },
             "equilibrium": {
                 "max_abs_excess_demand": equilibrium.max_abs_excess_demand,
+                "max_rel_excess_demand": equilibrium.max_rel_excess_demand,
                 "threshold": TATONNEMENT_TOL,
                 "fixed_point_iterations": equilibrium.fixed_point_iterations,
                 "tatonnement_iterations": equilibrium.tatonnement_iterations,

@@ -236,10 +236,74 @@ class Roots(Fixture):
             json.dumps({"packages": ["not-a-dict"]}),
             json.dumps({"packages": [{"name": "../escape", "rev": REV}]}),
             json.dumps({"packages": [{"name": "a/b", "rev": REV}]}),
+            json.dumps({"packages": [{"rev": REV}, {"name": "mathlib", "rev": REV}]}),
+            json.dumps({"packages": [{"name": "", "rev": REV}, {"name": "mathlib", "rev": REV}]}),
+            json.dumps({
+                "packages": [
+                    {"name": "mathlib", "rev": REV},
+                    {"name": "Cli", "rev": REV},
+                    {"name": "cli", "rev": REV},
+                ]
+            }),
         ):
             write(os.path.join(self.root, "lake-manifest.json"), bad_manifest)
             with self.assertRaises(W.WarmRefused):
                 W.manifest_packages(self.root)
+
+    def test_empty_or_whitespace_cache_root_env_is_refused(self):
+        for bad_env in ("", "   ", "\t"):
+            os.environ[W.ROOT_ENV] = bad_env
+            with self.assertRaises(W.WarmRefused):
+                W.cache_roots()
+
+    def test_same_dir_rejects_missing_paths_and_regular_files(self):
+        missing = os.path.join(self.tmp, "does-not-exist")
+        self.assertFalse(W.same_dir(missing, missing))
+        f_path = write(os.path.join(self.tmp, "regular-file"), "content")
+        self.assertFalse(W.same_dir(f_path, f_path))
+
+    def test_symlinked_or_file_lake_containers_and_generation_aliasing_refused(self):
+        # 1. .lake/packages as a symlink into the shared generation (PACKAGES-IN-CACHE)
+        lake_dir = os.path.join(self.root, ".lake")
+        pkgs_dir = os.path.join(lake_dir, "packages")
+        os.makedirs(lake_dir, exist_ok=True)
+        os.symlink(self.gen, pkgs_dir)
+        with self.assertRaises(W.WarmRefused):
+            W.plan(self.root)
+        with self.assertRaises(W.WarmRefused):
+            W.apply_links(self.root)
+        os.unlink(pkgs_dir)
+
+        # 2. .lake/packages as a regular file or dangling symlink
+        write(pkgs_dir, "not a directory")
+        with self.assertRaises(W.WarmRefused):
+            W.plan(self.root)
+        os.unlink(pkgs_dir)
+        os.symlink(os.path.join(self.tmp, "dangling"), pkgs_dir)
+        with self.assertRaises(W.WarmRefused):
+            W.plan(self.root)
+        os.unlink(pkgs_dir)
+        os.rmdir(lake_dir)
+
+        # 3. .lake itself as a symlink or regular file
+        other_lake = os.path.join(self.tmp, "other-lake")
+        os.makedirs(other_lake)
+        os.symlink(other_lake, lake_dir)
+        with self.assertRaises(W.WarmRefused):
+            W.plan(self.root)
+        os.unlink(lake_dir)
+        write(lake_dir, "not a directory")
+        with self.assertRaises(W.WarmRefused):
+            W.plan(self.root)
+        os.unlink(lake_dir)
+
+        # 4. checkout root aliasing the warm generation itself
+        write(
+            os.path.join(self.gen, "lake-manifest.json"),
+            json.dumps({"packages": [{"name": "mathlib", "rev": REV}]}),
+        )
+        with self.assertRaises(W.WarmRefused):
+            W.plan(self.gen)
 
 
 class Cli(Fixture):

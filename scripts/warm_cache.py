@@ -104,14 +104,20 @@ def manifest_packages(root):
     elif not isinstance(raw_packages, list):
         raise WarmRefused("lake-manifest.json 'packages' must be a list")
     out = []
+    seen_names = set()
     for pkg in raw_packages:
         if not isinstance(pkg, dict):
             raise WarmRefused("lake-manifest.json package entry must be an object")
         name = pkg.get("name")
-        if name is None or name == "":
-            continue
         if not _valid_segment(name):
             raise WarmRefused("invalid package name in lake-manifest.json: %r" % (name,))
+        folded_name = name.lower()
+        if folded_name in seen_names:
+            raise WarmRefused(
+                "duplicate or case-colliding package name in lake-manifest.json: %r"
+                % (name,)
+            )
+        seen_names.add(folded_name)
         raw_rev = pkg.get("rev")
         if raw_rev is None:
             rev = ""
@@ -149,8 +155,13 @@ def cache_roots():
     instead of silently redirected is the useful answer.
     """
     override = os.environ.get(ROOT_ENV)
-    if override:
-        return [os.path.abspath(os.path.expanduser(override))]
+    if override is not None:
+        stripped = override.strip()
+        if not stripped:
+            raise WarmRefused(
+                "%s is set to an empty or whitespace path: %r" % (ROOT_ENV, override)
+            )
+        return [os.path.abspath(os.path.expanduser(stripped))]
     seen, out = set(), []
     for r in ROOT_CANDIDATES:
         if r not in seen:
@@ -196,9 +207,20 @@ def match_package(gen, name):
     except OSError:
         return None
     if name in entries:
+        matches = [e for e in entries if e.lower() == name.lower()]
+        if len(matches) > 1:
+            raise WarmRefused(
+                "case-colliding package entries in generation %s for %s: %r"
+                % (gen, name, sorted(matches))
+            )
         return name
-    folded = {e.lower(): e for e in entries}
-    return folded.get(name.lower())
+    matches = [e for e in entries if e.lower() == name.lower()]
+    if len(matches) > 1:
+        raise WarmRefused(
+            "case-colliding package entries in generation %s for %s: %r"
+            % (gen, name, sorted(matches))
+        )
+    return matches[0] if matches else None
 
 
 def package_warm(gen, spelling):
@@ -215,17 +237,18 @@ def package_warm(gen, spelling):
 
 
 def same_dir(a, b):
-    """True when two paths are the same directory, not just the same string.
+    """True when two paths are the same existing directory, not just the same string.
 
     Needed because this estate's volumes are case-insensitive: a link written as
     `.../plausible` and a generation entry named `Plausible` are one directory,
     and comparing spellings would read that as drift. `os.path.samefile` answers
-    with inodes, so the case of the spelling stops mattering.
+    with inodes, so the case of the spelling stops mattering; missing paths or
+    regular files are never reported as the same directory.
     """
     try:
-        return os.path.samefile(a, b)
+        return os.path.isdir(a) and os.path.isdir(b) and os.path.samefile(a, b)
     except OSError:
-        return os.path.realpath(a) == os.path.realpath(b)
+        return False
 
 
 def state_of(link, gen, spelling):
@@ -253,15 +276,44 @@ def state_of(link, gen, spelling):
     return "missing", "absent"
 
 
+def _check_packages_container(root, gen):
+    """Refuse unsafe checkout container shapes before inspecting or creating links."""
+    if not os.path.isdir(root):
+        raise WarmRefused("checkout root is not a directory: %s" % root)
+    real_root = os.path.realpath(root)
+    real_gen = os.path.realpath(gen)
+    if same_dir(root, gen) or real_root == real_gen or real_root.startswith(real_gen + os.sep):
+        raise WarmRefused(
+            "checkout root %s aliases or lives inside warm generation %s" % (root, gen)
+        )
+    lake_dir = os.path.join(root, ".lake")
+    if os.path.islink(lake_dir):
+        raise WarmRefused(
+            "%s is a symlink; .lake must be a real checkout directory so builds"
+            " never write through into shared state" % lake_dir
+        )
+    if os.path.exists(lake_dir) and not os.path.isdir(lake_dir):
+        raise WarmRefused("%s exists and is not a directory" % lake_dir)
+    pkgs_dir = os.path.join(lake_dir, "packages")
+    if os.path.islink(pkgs_dir):
+        raise WarmRefused(
+            "%s is a symlink; only individual .lake/packages/<pkg> entries may be"
+            " symlinks into the warm generation" % pkgs_dir
+        )
+    if os.path.exists(pkgs_dir) and not os.path.isdir(pkgs_dir):
+        raise WarmRefused("%s exists and is not a directory" % pkgs_dir)
+    return pkgs_dir
+
+
 def plan(root, log=None):
     """[(name, state, note, target_or_"")] for every manifest package."""
     log = log or (lambda m: None)
     packages = manifest_packages(root)
     gen, base = find_generation(packages)
+    pkgs_dir = _check_packages_container(root, gen)
     log("  warm generation %s (root %s, mathlib %s)"
         % (gen, base, mathlib_rev(packages)))
     rows = []
-    pkgs_dir = os.path.join(root, ".lake", "packages")
     for name, _rev in packages:
         spelling = match_package(gen, name)
         if spelling is None:
