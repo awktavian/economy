@@ -218,6 +218,29 @@ class Roots(Fixture):
         with self.assertRaises(W.WarmRefused):
             W.find_generation(W.manifest_packages(self.root))
 
+    def test_empty_or_unsafe_mathlib_rev_is_refused(self):
+        # Empty rev used to resolve os.path.join(cache, "mathlib", "") to the
+        # existing <cache>/mathlib parent directory instead of refusing.
+        for bad_rev in ("", "   ", "../escape", "a/b"):
+            write(
+                os.path.join(self.root, "lake-manifest.json"),
+                json.dumps({"packages": [{"name": "mathlib", "rev": bad_rev}]}),
+            )
+            with self.assertRaises(W.WarmRefused):
+                W.find_generation(W.manifest_packages(self.root))
+
+    def test_unsafe_package_name_or_malformed_manifest_shape_is_refused(self):
+        for bad_manifest in (
+            json.dumps(["not", "an", "object"]),
+            json.dumps({"packages": "not-a-list"}),
+            json.dumps({"packages": ["not-a-dict"]}),
+            json.dumps({"packages": [{"name": "../escape", "rev": REV}]}),
+            json.dumps({"packages": [{"name": "a/b", "rev": REV}]}),
+        ):
+            write(os.path.join(self.root, "lake-manifest.json"), bad_manifest)
+            with self.assertRaises(W.WarmRefused):
+                W.manifest_packages(self.root)
+
 
 class Cli(Fixture):
 
@@ -266,6 +289,12 @@ class Cli(Fixture):
                          sorted(PACKAGES))
         self.assertEqual({p["state"] for p in d["packages"]}, {"linked"})
         self.assertEqual(d["blocking"], [])
+
+    def test_json_creates_missing_parent_directory(self):
+        out = os.path.join(self.tmp, "nested", "dir", "warm.json")
+        proc = self.run_cli("--root", self.root, "--plan", "--json", out)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(os.path.isfile(out))
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import subprocess
 import sys
@@ -184,6 +185,44 @@ class PillarTests(unittest.TestCase):
         self.assertEqual(hint.growth_sacrifice_at_recommended, 0.0)
         json.dumps(hint.as_dict(), allow_nan=False)
 
+    def test_kelly_bernoulli_high_edge_has_finite_kkt_residual(self):
+        rng = E.SplitMix64(17)
+        bern = E.kelly_bernoulli(
+            rng, win_prob=0.9999999995, odds=10.0, competitors=200)
+        self.assertTrue(math.isfinite(bern.kkt_residual))
+        self.assertLess(bern.kkt_residual, E.IDENTITY_TOL)
+        self.assertEqual(bern.dominance_violations, 0)
+
+    def test_kelly_portfolio_large_leverage_bound_resists_ulp_absorption(self):
+        rng = E.SplitMix64(19)
+        port = E.kelly_portfolio(
+            rng,
+            risk_free=1.0 + 1e-10,
+            up=1.5,
+            down=1.0,
+            prob_up=0.6,
+            competitors=200,
+        )
+        self.assertGreater(port.fraction_upper_bound, 1e9)
+        self.assertTrue(math.isfinite(port.growth_at_optimum))
+        self.assertTrue(math.isfinite(port.kkt_residual))
+        self.assertEqual(port.dominance_violations, 0)
+
+    def test_fractional_kelly_recommendation_is_order_invariant_and_guards_domain(self):
+        asc = E.fractional_kelly_tradeoff(
+            win_prob=0.6, odds=1.0, fractions=(0.25, 0.5, 0.75, 1.0))
+        desc = E.fractional_kelly_tradeoff(
+            win_prob=0.6, odds=1.0, fractions=(1.0, 0.75, 0.5, 0.25))
+        self.assertEqual(asc.recommended_lambda, desc.recommended_lambda)
+        self.assertAlmostEqual(
+            asc.recommended_fraction, desc.recommended_fraction, places=15)
+        with self.assertRaises(E.NumericalEconomyError):
+            E.fractional_kelly_tradeoff(win_prob=0.6, odds=1.0, fractions=(-0.1, 0.5))
+        with self.assertRaises(E.NumericalEconomyError):
+            E.fractional_kelly_tradeoff(win_prob=0.6, odds=1.0, fractions=(0.5, 5.5))
+        with self.assertRaises(E.NumericalEconomyError):
+            E.fractional_kelly_tradeoff(win_prob=0.6, odds=1.0, fractions=(True,))  # type: ignore[arg-type]
+
 
 class SchemaEnvelopeTests(unittest.TestCase):
     """The receipt carries the required WorldSense / z8.probably keys."""
@@ -296,6 +335,39 @@ class ValidatorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             E.validate_economy_receipt_epistemics(["not", "a", "dict"])  # type: ignore[arg-type]
 
+    def test_rejects_int_zero_for_deductive_proof(self):
+        bad = self._variant()
+        bad["probably"]["deductive_proof"] = 0
+        with self.assertRaises(ValueError):
+            E.validate_economy_receipt_epistemics(bad)
+        bad2 = self._variant()
+        bad2["kelly"]["bernoulli"]["deductive_proof"] = 0
+        with self.assertRaises(ValueError):
+            E.validate_economy_receipt_epistemics(bad2)
+
+    def test_rejects_claim_tier_and_boundary_gate_inflation(self):
+        for mutator in (
+            lambda d: d.__setitem__("claim_tier", "THEOREM"),
+            lambda d: d["reactor_optimization_hint"].__setitem__("hint_tier", "PROVED"),
+            lambda d: d.__setitem__("verdict", "PROVED"),
+            lambda d: d["probably"].__setitem__("truth_status", "THEOREM"),
+            lambda d: d["kelly"].__setitem__("status", "KERNEL_CLEAN"),
+        ):
+            bad = self._variant()
+            mutator(bad)
+            with self.assertRaises(ValueError):
+                E.validate_economy_receipt_epistemics(bad)
+
+    def test_rejects_empty_digest_and_nonfinite_float(self):
+        bad = self._variant()
+        bad["z8_meter"]["content_sha256"] = ""
+        with self.assertRaises(ValueError):
+            E.validate_economy_receipt_epistemics(bad)
+        bad_nan = self._variant()
+        bad_nan["arrow_debreu"]["results"]["max_abs_excess_demand"] = float("nan")
+        with self.assertRaises(ValueError):
+            E.validate_economy_receipt_epistemics(bad_nan)
+
 
 class DigestAndDeterminismTests(unittest.TestCase):
     """The receipt is byte-reproducible and tamper-evident."""
@@ -368,6 +440,53 @@ class PrimitiveGuardTests(unittest.TestCase):
         with self.assertRaises(E.NumericalEconomyError):
             E.marshallian_demand(ex, [0.0, 1.0])
 
+    def test_entropy_and_divergences_reject_nan_inf_bool_and_unnormalised(self):
+        for bad in ([float("nan"), 1.0], [float("inf"), 0.0], [True, False], [0.6, 0.6], []):
+            with self.assertRaises(E.NumericalEconomyError):
+                E.shannon_entropy(bad)  # type: ignore[arg-type]
+        with self.assertRaises(E.NumericalEconomyError):
+            E.cross_entropy([0.5, 0.5], [float("nan"), 0.5])
+        with self.assertRaises(E.NumericalEconomyError):
+            E.kl_divergence([True, False], [0.5, 0.5])  # type: ignore[list-item]
+        with self.assertRaises(E.NumericalEconomyError):
+            E.dot([1.0, True], [1.0, 1.0])  # type: ignore[list-item]
+        with self.assertRaises(E.NumericalEconomyError):
+            E.l2_squared([1.0, float("nan")], [1.0, 1.0])
+        with self.assertRaises(E.NumericalEconomyError):
+            E._score_pair([True], [1.0])  # type: ignore[list-item]
+
+    def test_exchange_and_sweeps_reject_bool_nan_empty_and_zero_samples(self):
+        with self.assertRaises(E.NumericalEconomyError):
+            E.CobbDouglasExchange(alpha=((True, 0.0),), omega=((1.0, 1.0),))  # type: ignore[arg-type]
+        with self.assertRaises(E.NumericalEconomyError):
+            E.CobbDouglasExchange(alpha=((),), omega=((),))
+        with self.assertRaises(E.NumericalEconomyError):
+            E.CobbDouglasExchange(
+                alpha=((0.5, 0.5),), omega=((1.0, 1.0),), goods=("only_one",))
+        ex = E.CobbDouglasExchange(alpha=((0.5, 0.5),), omega=((1.0, 1.0),))
+        rng = E.SplitMix64(5)
+        with self.assertRaises(E.NumericalEconomyError):
+            E.solve_equilibrium(ex, rng, price_samples=0)
+        with self.assertRaises(E.NumericalEconomyError):
+            E.verify_scoring_rules(rng, n_pairs=0)
+        with self.assertRaises(E.NumericalEconomyError):
+            E.verify_scoring_rules(rng, support=0)
+        with self.assertRaises(E.NumericalEconomyError):
+            E.build_economy_worldsense_receipt(skip_census=True, kelly_competitors=0)
+        with self.assertRaises(E.NumericalEconomyError):
+            E.build_economy_worldsense_receipt(skip_census=1)  # type: ignore[arg-type]
+
+    def test_splitmix_uniform_and_simplex_guards(self):
+        rng = E.SplitMix64(42)
+        with self.assertRaises(E.NumericalEconomyError):
+            rng.uniform(1.0, 0.0)
+        with self.assertRaises(E.NumericalEconomyError):
+            rng.uniform(False, 1.0)  # type: ignore[arg-type]
+        with self.assertRaises(E.NumericalEconomyError):
+            rng.simplex(0)
+        with self.assertRaises(E.NumericalEconomyError):
+            rng.simplex(True)  # type: ignore[arg-type]
+
 
 class ForecastTests(unittest.TestCase):
     """Forecast-table exposures are reported as descriptive, never accuracy."""
@@ -389,6 +508,47 @@ class ForecastTests(unittest.TestCase):
         self.assertEqual(fc["source"], E.FORECAST_TABLE_REL)
         if not fc["present"]:
             self.assertIsNotNone(fc["absence"])
+
+    def test_horizon_alignment_and_explicit_exposure_header(self):
+        fc = E.parse_forecast_exposures(REPO_ROOT)
+        self.assertTrue(fc["present"])
+        pair_key = next(
+            k for k in fc["shared_horizons"]
+            if k.startswith("calBEA2026") and "|calBaseline" in k
+        )
+        self.assertEqual(fc["shared_horizons"][pair_key], [4, 8, 12, 24, 36])
+        # Aligned across shared horizons [4, 8, 12, 24, 36]:
+        # (0.1667-0.124)^2 + (0.3333-0.184)^2 + (0.6667-0.273)^2 + (1-0.908)^2 + 0
+        self.assertAlmostEqual(
+            fc["pairwise_brier_divergence"][pair_key],
+            0.18757747,
+            places=8,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            table_dir = os.path.join(tmp, "forecasts")
+            os.makedirs(table_dir, exist_ok=True)
+            with open(os.path.join(table_dir, "forecast_table.md"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "## calAlpha\n"
+                    "| t | I(t) | exposure |\n"
+                    "|---|---|---|\n"
+                    "| 0 | 1.00 | 0.25 |\n"
+                    "| 12 | 2.00 | 0.75 |\n\n"
+                    "## calBeta\n"
+                    "| t | I(t) | exposure |\n"
+                    "|---|---|---|\n"
+                    "| 0 | 0.50 | 0.25 |\n"
+                    "| 6 | 0.90 | 0.40 |\n"
+                    "| 12 | 1.80 | 0.50 |\n"
+                )
+            parsed = E.parse_forecast_exposures(tmp)
+            self.assertEqual(parsed["calibrations"]["calAlpha"], [0.25, 0.75])
+            self.assertEqual(parsed["shared_horizons"]["calAlpha|calBeta"], [0, 12])
+            self.assertAlmostEqual(
+                parsed["pairwise_brier_divergence"]["calAlpha|calBeta"],
+                (0.25 - 0.25) ** 2 + (0.75 - 0.50) ** 2,
+                places=12,
+            )
 
 
 class CliTests(unittest.TestCase):
@@ -415,6 +575,37 @@ class CliTests(unittest.TestCase):
         receipt["probably"]["deductive_proof"] = True
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
             json.dump(receipt, fh)
+            path = fh.name
+        try:
+            proc = subprocess.run(
+                [sys.executable, self._script(), "--check-file", path],
+                capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(proc.returncode, 1)
+        finally:
+            os.unlink(path)
+
+    def test_check_file_rejects_empty_digest_tampered_payload_and_nan(self):
+        base = E.build_economy_worldsense_receipt(skip_census=True)
+        empty_digest = copy.deepcopy(base)
+        empty_digest["z8_meter"]["content_sha256"] = ""
+        tampered = copy.deepcopy(base)
+        tampered["kelly"]["bernoulli"]["kelly_fraction"] = 0.5
+        for payload in (empty_digest, tampered):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+                json.dump(payload, fh)
+                path = fh.name
+            try:
+                proc = subprocess.run(
+                    [sys.executable, self._script(), "--check-file", path],
+                    capture_output=True, text=True, timeout=60, check=False)
+                self.assertEqual(proc.returncode, 1)
+            finally:
+                os.unlink(path)
+        nan_json = json.dumps(base).replace(
+            str(base["kelly"]["bernoulli"]["kelly_fraction"]), "NaN", 1
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            fh.write(nan_json)
             path = fh.name
         try:
             proc = subprocess.run(

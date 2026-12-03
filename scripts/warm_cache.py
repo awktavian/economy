@@ -77,6 +77,15 @@ def repo_root(default=None):
     return os.path.abspath(here)
 
 
+def _valid_segment(seg):
+    """True when `seg` is a single safe path component (not '.', '..', or a path)."""
+    if not isinstance(seg, str):
+        return False
+    if not seg or seg != seg.strip() or seg in (".", ".."):
+        return False
+    return "/" not in seg and "\\" not in seg and "\x00" not in seg
+
+
 def manifest_packages(root):
     """[(name, full_rev)] from lake-manifest.json, manifest order."""
     path = os.path.join(root, "lake-manifest.json")
@@ -87,12 +96,32 @@ def manifest_packages(root):
             data = json.load(fh)
     except (OSError, ValueError) as exc:
         raise WarmRefused("lake-manifest.json unreadable: %s" % exc)
+    if not isinstance(data, dict):
+        raise WarmRefused("lake-manifest.json root must be a JSON object")
+    raw_packages = data.get("packages")
+    if raw_packages is None:
+        raw_packages = []
+    elif not isinstance(raw_packages, list):
+        raise WarmRefused("lake-manifest.json 'packages' must be a list")
     out = []
-    for pkg in data.get("packages") or []:
+    for pkg in raw_packages:
+        if not isinstance(pkg, dict):
+            raise WarmRefused("lake-manifest.json package entry must be an object")
         name = pkg.get("name")
-        rev = (pkg.get("rev") or "").strip()
-        if name:
-            out.append((name, rev))
+        if name is None or name == "":
+            continue
+        if not _valid_segment(name):
+            raise WarmRefused("invalid package name in lake-manifest.json: %r" % (name,))
+        raw_rev = pkg.get("rev")
+        if raw_rev is None:
+            rev = ""
+        elif not isinstance(raw_rev, str):
+            raise WarmRefused("invalid rev for %s in lake-manifest.json" % name)
+        else:
+            rev = raw_rev.strip()
+        if rev and not _valid_segment(rev):
+            raise WarmRefused("invalid rev for %s in lake-manifest.json: %r" % (name, raw_rev))
+        out.append((name, rev))
     if not out:
         raise WarmRefused("lake-manifest.json lists no packages")
     return out
@@ -101,6 +130,10 @@ def manifest_packages(root):
 def mathlib_rev(packages):
     for name, rev in packages:
         if name.lower() == "mathlib":
+            if not _valid_segment(rev):
+                raise WarmRefused(
+                    "the manifest mathlib entry has an empty or unsafe rev: %r" % (rev,)
+                )
             return rev
     raise WarmRefused("the manifest has no mathlib entry, so there is no"
                       " generation to bind to")
@@ -325,6 +358,9 @@ def main(argv=None):
             "blocking": bad,
             "ready": not bad,
         }
+        json_parent = os.path.dirname(os.path.abspath(args.json_out))
+        if json_parent:
+            os.makedirs(json_parent, exist_ok=True)
         with open(args.json_out, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, sort_keys=True)
             fh.write("\n")

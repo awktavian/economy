@@ -1365,6 +1365,7 @@ class BuildSlotLease(SubprocessPatched):
         fake = self.install(acquire_rc=1)
         with self.assertRaises(A.SlotRefused):
             self.lease().acquire()
+        self.assertEqual(fake.verbs, ["acquire"])
 
     def test_disabled_table_is_admitted_but_not_held(self):
         fake = self.install(acquire_out=FakeSubprocess.DISABLED)
@@ -1481,6 +1482,7 @@ class ProbeBatchCommand(SubprocessPatched):
     def test_a_walled_batch_is_an_error_not_a_pass(self):
         fake = self.install(probe_rc=124)
         _f, _u, errors, _n = self.audit()
+        self.assertEqual(len(fake.probes), 1)
         self.assertTrue(any("wall bound" in e for e in errors), errors)
 
     def test_answers_are_read_from_the_kernel(self):
