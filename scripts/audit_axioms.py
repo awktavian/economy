@@ -71,6 +71,11 @@ import subprocess
 import sys
 import tempfile
 
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None
+
 # --------------------------------------------------------------------------
 # Contract constants
 # --------------------------------------------------------------------------
@@ -173,61 +178,151 @@ DECL_KINDS = KERNEL_KINDS + (
     "opaque",
 )
 
-MODIFIERS = ("private", "protected", "noncomputable", "partial", "unsafe", "meta")
+MODIFIERS = (
+    "private",
+    "protected",
+    "public",
+    "noncomputable",
+    "partial",
+    "unsafe",
+    "meta",
+    "local",
+    "scoped",
+)
 
 #: Bodies that compile but prove nothing (CLAUDE.md hard rule 2). Detection is
-#: line-local: `:= True` on a theorem line, or a theorem line ending in `:=`
-#: with one of these tokens as the first token of the next line.
+#: signature-aware: `:= True` on a theorem line, after a multi-line signature,
+#: or on the next line when the signature ends in `:=`.
 PLACEHOLDER_BODIES = ("True", "PUnit", "trivial", "⊥")
 
 # --------------------------------------------------------------------------
 # Comment / string stripping
 # --------------------------------------------------------------------------
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_INTERP_SPACE_PREFIXES = frozenset(("s", "m", "f"))
 
-def strip_comments(text):
-    """Blank out Lean comments and string literals, keeping offsets intact.
 
-    Lean block comments ``/- ... -/`` nest and doc comments ``/-- ... -/`` use
-    the same closer, so a depth counter is required.  ``--`` runs to end of
-    line.  String literals (including ``#"..."#`` raw strings and
-    ``#[[...]]#``) and char literals are blanked as well: a ``sorry`` written
-    inside a string is not a tactic.
+def _is_ident_char(ch):
+    """True when `ch` can belong to a Lean identifier (and thus precede a prime)."""
+    return ch.isalnum() or ch in "_'»"
 
-    The result has the same length and the same newline positions as the
-    input, so an index maps to the same line number in the original source.
+
+def _is_interpolated_string_start(text, quote_idx):
+    """True when `text[quote_idx] == '"'` opens a Lean interpolated string.
+
+    Supports `<prefix>!"..."` (for `s!`, `m!`, `f!` and custom interpolators)
+    and `(s|m|f)! "..."` with horizontal whitespace between `!` and `"`. Plain
+    macro calls such as `panic! "msg {not_code}"` remain plain strings.
     """
-    out = list(text)
-    i, n = 0, len(text)
+    if quote_idx <= 0:
+        return False
+    if text[quote_idx - 1] == "!":
+        return quote_idx >= 2 and _is_ident_char(text[quote_idx - 2])
+    j = quote_idx - 1
+    while j >= 0 and text[j] in " \t":
+        j -= 1
+    if j <= 0 or text[j] != "!":
+        return False
+    k = j - 1
+    while k >= 0 and _is_ident_char(text[k]):
+        k -= 1
+    return text[k + 1:j] in _INTERP_SPACE_PREFIXES
+
+
+def _scan_interpolated_string(text, quote_idx):
+    r"""Return `(end_idx, blank_spans)` for an interpolated string, or `(-1, [])`.
+
+    Literal chunks are masked (honoring backslash escapes like `\\`, `\"`, and
+    `\{`), while `{...}` holes are lexed recursively so live code inside holes
+    remains visible to token scans and comments/strings inside holes are masked.
+    """
+    i, n = quote_idx + 1, len(text)
+    lit_start = quote_idx
+    spans = []
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            spans.append((lit_start, i + 1))
+            return i + 1, spans
+        if ch == "{":
+            spans.append((lit_start, i))
+            end_hole, hole_spans = _strip_segment(text, i + 1, stop_at_rbrace=True)
+            if end_hole == -1:
+                return -1, []
+            spans.extend(hole_spans)
+            lit_start = end_hole + 1
+            i = end_hole + 1
+            continue
+        i += 1
+    return -1, []
+
+
+def _strip_segment(text, start, stop_at_rbrace=False):
+    """Scan Lean source from `start`, collecting `(lo, hi)` spans to blank."""
+    spans = []
+    i, n = start, len(text)
     block_depth = 0
+    block_start = -1
+    brace_depth = 1 if stop_at_rbrace else 0
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
         if block_depth:
             if ch == "/" and nxt == "-":
                 block_depth += 1
-                out[i] = out[i + 1] = " "
                 i += 2
                 continue
             if ch == "-" and nxt == "/":
                 block_depth -= 1
-                out[i] = out[i + 1] = " "
                 i += 2
+                if block_depth == 0:
+                    spans.append((block_start, i))
+                    block_start = -1
                 continue
-            if ch != "\n":
-                out[i] = " "
             i += 1
             continue
+        if stop_at_rbrace:
+            if ch == "{":
+                brace_depth += 1
+                i += 1
+                continue
+            if ch == "}":
+                brace_depth -= 1
+                if brace_depth == 0:
+                    return i, spans
+                i += 1
+                continue
         if ch == "/" and nxt == "-":
-            block_depth += 1
-            out[i] = out[i + 1] = " "
-            i += 2
+            block_depth = 1
+            block_start = i
+            # Lean 4 doc-comment openers `/--` and `/-!` consume 3 characters
+            # before nested comment scanning, so `/--/` is an open doc comment
+            # whose body begins with `/`, not a self-closing comment.
+            third = text[i + 2] if i + 2 < n else ""
+            i += 3 if third in ("-", "!") else 2
             continue
         if ch == "-" and nxt == "-":
-            while i < n and text[i] != "\n":
-                out[i] = " "
-                i += 1
+            end = text.find("\n", i + 2)
+            end = n if end == -1 else end
+            spans.append((i, end))
+            i = end
             continue
+        if ch == "r" and (i == 0 or not _is_ident_char(text[i - 1])):
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            hashes = j - (i + 1)
+            if j < n and text[j] == '"':
+                close = _find_raw_string_end(text, j + 1, "#" * hashes)
+                if close != -1:
+                    end = close + 1 + hashes
+                    spans.append((i, end))
+                    i = end
+                    continue
         if ch == "#":
             j = i
             while j < n and text[j] == "#":
@@ -236,34 +331,69 @@ def strip_comments(text):
             if hashes and text[j:j + 2] == "[[":
                 close = text.find("]]" + "#" * hashes, j + 2)
                 if close != -1:
-                    _blank(out, i, close + 2 + hashes)
-                    i = close + 2 + hashes
+                    end = close + 2 + hashes
+                    spans.append((i, end))
+                    i = end
                     continue
             if hashes and j < n and text[j] == '"':
                 close = _find_raw_string_end(text, j + 1, "#" * hashes)
                 if close != -1:
-                    _blank(out, i, close + hashes)
-                    i = close + hashes
+                    end = close + 1 + hashes
+                    spans.append((i, end))
+                    i = end
                     continue
             i += 1
             continue
         if ch == '"':
+            if _is_interpolated_string_start(text, i):
+                end, interp_spans = _scan_interpolated_string(text, i)
+                if end != -1:
+                    spans.extend(interp_spans)
+                    i = end
+                else:
+                    i += 1
+                continue
             close = _find_string_end(text, i + 1)
             if close == -1:
                 i += 1
                 continue
-            _blank(out, i, close + 1)
+            spans.append((i, close + 1))
             i = close + 1
             continue
         if ch == "'":
-            close = _find_char_end(text, i + 1)
-            if close != -1:
-                _blank(out, i, close + 1)
-                i = close + 1
-                continue
+            if i == 0 or not _is_ident_char(text[i - 1]):
+                close = _find_char_end(text, i + 1)
+                if close != -1:
+                    spans.append((i, close + 1))
+                    i = close + 1
+                    continue
             i += 1
             continue
         i += 1
+    if block_depth:
+        if stop_at_rbrace:
+            return -1, []
+        spans.append((block_start, n))
+    if stop_at_rbrace:
+        return -1, []
+    return n, spans
+
+
+def strip_comments(text):
+    """Blank out Lean comments and string literals, keeping offsets intact.
+
+    Lean block comments ``/- ... -/`` nest and doc comments ``/-- ... -/`` and
+    ``/-! ... -/`` consume a 3-character opener before nested scanning. ``--``
+    runs to end of line. Plain strings, raw strings (``r#"..."#``, ``r"..."``,
+    legacy ``#"..."#``, and ``#[[...]]#``), literal segments of interpolated
+    strings (keeping ``{...}`` expression holes live), and character literals
+    (never identifier primes like ``h1'``) are blanked while preserving length
+    and newline positions.
+    """
+    out = list(text)
+    _, spans = _strip_segment(text, 0, stop_at_rbrace=False)
+    for lo, hi in spans:
+        _blank(out, lo, hi)
     return "".join(out)
 
 
@@ -286,36 +416,40 @@ def _find_string_end(text, start):
 
 
 def _find_raw_string_end(text, start, term):
-    """Index of the closing quote of a `#`*n delimited raw string, or -1."""
-    i, n = start, len(text)
-    while i < n:
-        if text[i] == '"' and text[i:i + len(term)] == term:
-            return i
-        i += 1
-    return -1
+    """Index of the closing quote of a raw string terminated by `"` + `term`, or -1."""
+    return text.find('"' + term, start)
 
 
 def _find_char_end(text, start):
-    i, n = start, len(text)
-    if i >= n:
+    """Index of the closing `'` for a Lean 4 character literal, or -1."""
+    n = len(text)
+    if start >= n or text[start] in ("\n", "'"):
         return -1
-    if text[i] == "\\":
-        i += 2
-        return i if i < n and text[i] == "'" else -1
-    while i < n:
-        if text[i] == "'":
-            return i
-        if text[i] == "\n":
+    if text[start] == "\\":
+        if start + 1 >= n or text[start + 1] == "\n":
             return -1
-        i += 1
-    return -1
+        esc = text[start + 1]
+        if esc == "x":
+            if (start + 4 < n
+                    and all(c in _HEX_DIGITS for c in text[start + 2:start + 4])
+                    and text[start + 4] == "'"):
+                return start + 4
+            return -1
+        if esc == "u":
+            if (start + 6 < n
+                    and all(c in _HEX_DIGITS for c in text[start + 2:start + 6])
+                    and text[start + 6] == "'"):
+                return start + 6
+            return -1
+        return start + 2 if start + 2 < n and text[start + 2] == "'" else -1
+    return start + 1 if start + 1 < n and text[start + 1] == "'" else -1
 
 
 # --------------------------------------------------------------------------
 # Token scanning
 # --------------------------------------------------------------------------
 
-_NAME_STOP = set(" \t\r\n([{:,|;\"'")
+_NAME_STOP = set(" \t\r\n([{}]):,|;\"")
 
 
 def _read_token(text, i):
@@ -326,13 +460,22 @@ def _read_token(text, i):
 
 
 def token_hits(line, word):
-    """Columns where `word` occurs in `line` as a standalone Lean token."""
+    """Columns where `word` occurs in `line` as a standalone Lean token.
+
+    Accepts `_root_.<word>` as a root-qualified reference so `_root_.sorryAx`,
+    `_root_.sorry`, and `_root_.native_decide` cannot bypass token boundaries.
+    """
     hits = []
     for m in re.finditer(re.escape(word), line):
         s, e = m.start(), m.end()
         before = line[s - 1] if s > 0 else " "
         after = line[e] if e < len(line) else " "
-        if before.isalnum() or before in "_'.":
+        if before == "." and line[:s].endswith("_root_."):
+            root_start = s - len("_root_.")
+            root_before = line[root_start - 1] if root_start > 0 else " "
+            if root_before.isalnum() or root_before in "_'.":
+                continue
+        elif before.isalnum() or before in "_'.":
             continue
         if after.isalnum() or after in "_'.":
             continue
@@ -370,67 +513,210 @@ class FileScan(object):
 _MOD_RE = re.compile(r"^(%s)\s+" % "|".join(MODIFIERS))
 _KIND_RE = re.compile(r"^(%s)\b\s*" % "|".join(DECL_KINDS))
 _NS_RE = re.compile(r"^namespace\s+(\S+)\s*$")
-_END_RE = re.compile(r"^end\s+(\S+)?\s*$")
+_SECTION_RE = re.compile(r"^section(?:\s+(\S+))?\s*$")
+_END_RE = re.compile(r"^end(?:\s+(\S+))?\s*$")
 _ASSIGN_BODY_RE = re.compile(r":=\s*(\S+)")
+_ATTR_EXTERN_RE = re.compile(r"\b(?:extern|implemented_by)\b")
+_DECIDE_NATIVE_RE = re.compile(
+    r"(?<![A-Za-z0-9_'.])decide(?:\s+[+-][A-Za-z_][A-Za-z0-9_]*)*\s+\+native(?![A-Za-z0-9_'])"
+)
+_SIG_ABORT_RE = re.compile(
+    r"^(?:import|open|variable|universe|set_option|attribute|mutual|end|namespace|section|#)\b"
+)
+
+
+def _consume_attr_block(text, start, depth):
+    """Advance from `start` through `[` / `]` brackets; return `(next_idx, depth, chunk)`."""
+    i, n = start, len(text)
+    while i < n and depth > 0:
+        if text[i] == "[":
+            depth += 1
+        elif text[i] == "]":
+            depth -= 1
+        i += 1
+    return i, depth, text[start:i]
+
+
+def _strip_decl_prefix(head):
+    """Strip leading `@[...]` attributes and modifiers from a Lean header."""
+    mods = []
+    attr_chunks = []
+    while head:
+        if head.startswith("@["):
+            end, depth, chunk = _consume_attr_block(head, 2, 1)
+            attr_chunks.append(chunk)
+            if depth > 0:
+                return "", mods, attr_chunks, depth
+            head = head[end:].lstrip()
+            continue
+        m = _MOD_RE.match(head)
+        if m:
+            mods.append(m.group(1))
+            head = head[m.end():].lstrip()
+            continue
+        break
+    return head, mods, attr_chunks, 0
+
+
+def _find_top_level_assign(line, initial_depth=0):
+    """Return `(assign_idx_or_neg1, final_delim_depth)` for `:=` outside delimiters."""
+    depth = initial_depth
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch == ":" and i + 1 < n and line[i + 1] == "=":
+            return i, depth
+        i += 1
+    return -1, depth
+
+
+def _pop_scope(scopes, target):
+    """Apply Lean `end` / `end Foo` / `end A.B` to `(kind, name)` scope stack."""
+    if not scopes:
+        return
+    if not target:
+        scopes.pop()
+        return
+    parts = [p for p in target.split(".") if p]
+    if not parts:
+        scopes.pop()
+        return
+    m = len(parts)
+    for k in range(len(scopes) - m, -1, -1):
+        if [scopes[k + j][1] for j in range(m)] == parts:
+            del scopes[k:]
+            return
+    leaf = parts[-1]
+    for k in range(len(scopes) - 1, -1, -1):
+        if scopes[k][1] == leaf:
+            del scopes[k:]
+            return
+
+
+def _check_assign_placeholder(scan, text_from_assign, line_no):
+    """Check a `:= ...` tail for a placeholder body. Returns True if body is on next line."""
+    tail = text_from_assign[2:].strip()
+    if not tail:
+        return True
+    first = tail.split(None, 1)[0].rstrip(",;)]}")
+    if first in PLACEHOLDER_BODIES:
+        scan.placeholders.append(line_no)
+    return False
 
 
 def scan_source(rel, raw):
     """Scan one Lean file: comments stripped first, then namespaces and bans."""
     code = strip_comments(raw)
     scan = FileScan(rel)
-    stack = []
+    scopes = []
     pending_body = False
+    in_proof_sig = False
+    sig_delim_depth = 0
+    attr_depth = 0
+    pending_mods = []
     for line_no, line in enumerate(code.splitlines(), start=1):
         body = line.strip()
         if not body:
             continue
+        _collect_bans(scan, body, line_no)
+        if attr_depth > 0:
+            end, attr_depth, chunk = _consume_attr_block(body, 0, attr_depth)
+            if _ATTR_EXTERN_RE.search(chunk):
+                scan.extern += 1
+            if attr_depth > 0:
+                continue
+            body = body[end:].lstrip()
+            if not body:
+                continue
         if pending_body:
             # a theorem written as `theorem foo : T :=` with the body on the
             # next line: still the same claim, still checked
             pending_body = False
             if body.split(None, 1)[0].rstrip(",;)]}") in PLACEHOLDER_BODIES:
                 scan.placeholders.append(line_no)
-        _collect_bans(scan, body, line_no)
-        head = body
-        mods = []
-        while True:
-            m = _MOD_RE.match(head)
-            if not m:
-                break
-            mods.append(m.group(1))
-            head = head[m.end():].lstrip()
+        head, mods, attr_chunks, new_attr_depth = _strip_decl_prefix(body)
+        if pending_mods:
+            mods = pending_mods + mods
+            pending_mods = []
+        for chunk in attr_chunks:
+            if _ATTR_EXTERN_RE.search(chunk):
+                scan.extern += 1
+        if new_attr_depth > 0:
+            attr_depth = new_attr_depth
+            pending_mods = mods
+            in_proof_sig = False
+            sig_delim_depth = 0
+            continue
         m = _NS_RE.match(head)
         if m:
-            stack.append(m.group(1))
-            for k in range(1, len(stack) + 1):
-                scan.namespaces.add(".".join(stack[:k]))
+            in_proof_sig = False
+            sig_delim_depth = 0
+            for part in m.group(1).split("."):
+                if part:
+                    scopes.append(("namespace", part))
+            ns_parts = [nm for kind, nm in scopes if kind == "namespace" and nm]
+            for k in range(1, len(ns_parts) + 1):
+                scan.namespaces.add(".".join(ns_parts[:k]))
+            continue
+        m = _SECTION_RE.match(head)
+        if m:
+            in_proof_sig = False
+            sig_delim_depth = 0
+            sec_name = m.group(1) or ""
+            if sec_name:
+                for part in sec_name.split("."):
+                    if part:
+                        scopes.append(("section", part))
+            else:
+                scopes.append(("section", ""))
             continue
         m = _END_RE.match(head)
         if m:
-            leaf = (m.group(1) or "").split(".")[-1]
-            for k in range(len(stack) - 1, -1, -1):
-                if stack[k].split(".")[-1] == leaf:
-                    del stack[k:]
-                    break
-            else:
-                if leaf and stack and stack[-1].split(".")[-1] == leaf:
-                    stack.pop()
-                elif stack:
-                    stack.pop()
+            in_proof_sig = False
+            sig_delim_depth = 0
+            _pop_scope(scopes, m.group(1))
             continue
         m = _KIND_RE.match(head)
-        if not m:
+        if m:
+            in_proof_sig = False
+            sig_delim_depth = 0
+            kind = m.group(1)
+            raw_name, _ = _read_token(head, m.end())
+            if raw_name.startswith(":") or not raw_name or kind in ("instance", "example"):
+                name = ""
+                full = ""
+            elif raw_name.startswith("_root_."):
+                full = raw_name[len("_root_."):]
+                name = full.split(".")[-1] if full else ""
+            else:
+                name = raw_name
+                ns_parts = [nm for sk, nm in scopes if sk == "namespace" and nm]
+                full = ".".join([p for p in ns_parts + [name] if p])
+            if kind == "axiom":
+                scan.axioms.append((name or "<anonymous>", line_no))
+            scan.decls.append(Decl(kind, name, full, line_no, rel, "private" in mods))
+            if kind in KERNEL_KINDS:
+                assign_idx, delim_depth = _find_top_level_assign(head)
+                if assign_idx != -1:
+                    pending_body = _check_assign_placeholder(scan, head[assign_idx:], line_no)
+                else:
+                    in_proof_sig = True
+                    sig_delim_depth = delim_depth
             continue
-        kind = m.group(1)
-        name, _ = _read_token(head, m.end())
-        if name.startswith(":") or not name or kind in ("instance", "example"):
-            name = ""
-        if kind == "axiom":
-            scan.axioms.append((name or "<anonymous>", line_no))
-        full = ".".join([p for p in stack + [name] if p]) if name else ""
-        scan.decls.append(Decl(kind, name, full, line_no, rel, "private" in mods))
-        if kind in KERNEL_KINDS and body.rstrip().endswith(":="):
-            pending_body = True
+        if in_proof_sig:
+            if body.startswith("|") or _SIG_ABORT_RE.match(head):
+                in_proof_sig = False
+                sig_delim_depth = 0
+            else:
+                assign_idx, sig_delim_depth = _find_top_level_assign(body, sig_delim_depth)
+                if assign_idx != -1:
+                    in_proof_sig = False
+                    sig_delim_depth = 0
+                    pending_body = _check_assign_placeholder(scan, body[assign_idx:], line_no)
     return scan, code
 
 
@@ -444,20 +730,20 @@ def _collect_bans(scan, body, line_no):
     ):
         # token boundaries mean `decide` cannot match the tail of
         # `native_decide`, and `sorry` cannot match inside `sorryAx`
-        for col in token_hits(body, word):
+        for _col in token_hits(body, word):
             getattr(scan, bucket).append(line_no)
+    for _m in _DECIDE_NATIVE_RE.finditer(body):
+        scan.native_decide.append(line_no)
     if body.startswith("#print axioms"):
         scan.print_axioms += 1
-    if "@[extern" in body or "@[implemented_by" in body:
-        scan.extern += 1
-    if _is_proof_head(body):
-        m = _ASSIGN_BODY_RE.search(body)
-        if m and m.group(1).rstrip(",;)]}").strip() in PLACEHOLDER_BODIES:
-            scan.placeholders.append(line_no)
 
 
 def _is_proof_head(body):
-    return bool(re.match(r"^(%s\s+)*(%s)\b" % ("|".join(MODIFIERS), "|".join(KERNEL_KINDS)), body))
+    head, _mods, _attrs, depth = _strip_decl_prefix(body.strip())
+    if depth > 0:
+        return False
+    m = _KIND_RE.match(head)
+    return bool(m and m.group(1) in KERNEL_KINDS)
 
 
 def discover_lean_files(root):
@@ -570,8 +856,11 @@ NON_CITATION_WORDS = frozenset(ALLOWED_AXIOMS) | frozenset((
 #: Top-level name components owned by a dependency, not by this corpus.
 EXTERNAL_ROOTS = ("Mathlib", "Lean", "Std", "Init", "Batteries", "Aesop")
 
-_CITATION_SHAPE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
+_CITATION_SHAPE = re.compile(r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*\Z")
 _FILE_SUFFIX = re.compile(r"\.(md|lean|py|json|yml|yaml|toml|txt)\Z")
+_PRINT_AXIOMS_CITE_RE = re.compile(r"#print\s+axioms\s+([A-Za-z_][A-Za-z0-9_.']*)")
+_CENSUS_BEGIN_RE = re.compile(r"^[ \t]*(?:#[ \t]*)?%s[ \t]*$" % re.escape(CENSUS_BEGIN), re.M)
+_CENSUS_END_RE = re.compile(r"^[ \t]*(?:#[ \t]*)?%s[ \t]*$" % re.escape(CENSUS_END), re.M)
 
 
 def readme_citations(readme_text):
@@ -599,9 +888,10 @@ def readme_citations(readme_text):
             continue
         if tok not in cites:
             cites.append(tok)
-    m = re.search(r"#print axioms\s+([A-Za-z_][A-Za-z0-9_.]*)", readme_text)
-    if m and m.group(1) not in cites:
-        cites.append(m.group(1))
+    for m in _PRINT_AXIOMS_CITE_RE.finditer(readme_text):
+        name = m.group(1).rstrip(".")
+        if name and name not in cites:
+            cites.append(name)
     return cites
 
 
@@ -616,7 +906,7 @@ def typed_names(c):
     for path in c["files"]:
         with open(path, "r", encoding="utf-8") as fh:
             code = strip_comments(fh.read())
-        for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:", code):
+        for m in re.finditer(r"(?<![A-Za-z0-9_'])([A-Za-z_][A-Za-z0-9_']*)\s*:", code):
             names.add(m.group(1))
     return names
 
@@ -650,23 +940,66 @@ def citation_resolves(tok, universe, full_names):
     return False
 
 
-def parse_census_block(text):
-    """The dict inside the audit-census block, or None when the block is absent."""
-    if CENSUS_BEGIN not in text or CENSUS_END not in text:
-        return None
-    seg = text.split(CENSUS_BEGIN, 1)[1].split(CENSUS_END, 1)[0]
+def _locate_census_block(text):
+    """Locate the single line-anchored audit-census block in `text`.
+
+    Returns `(status, seg_or_reason, span_or_None)` where `status` is one of
+    `"ok"`, `"absent"`, or `"malformed"`.
+    """
+    begins = list(_CENSUS_BEGIN_RE.finditer(text))
+    ends = list(_CENSUS_END_RE.finditer(text))
+    if not begins and not ends:
+        return "absent", None, None
+    if len(begins) != 1 or len(ends) != 1:
+        return (
+            "malformed",
+            "expected exactly one `%s` and one `%s` marker (found %d begin, %d end)"
+            % (CENSUS_BEGIN, CENSUS_END, len(begins), len(ends)),
+            None,
+        )
+    b, e = begins[0], ends[0]
+    if b.end() > e.start():
+        return (
+            "malformed",
+            "`%s` appears before `%s`" % (CENSUS_END, CENSUS_BEGIN),
+            None,
+        )
+    return "ok", text[b.end():e.start()], (b.start(), e.end())
+
+
+def _parse_census_segment(seg):
+    """Parse key/value pairs inside a census segment, returning `(dict, problems)`."""
     out = {}
-    for line in seg.splitlines():
-        line = line.strip().strip("`").strip()
-        if ":" not in line or line.startswith("#"):
+    problems = []
+    for raw_line in seg.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        key, val = line.split(":", 1)
+        clean = stripped.strip("`").strip()
+        if ":" not in clean:
+            problems.append("README census contains malformed line %r" % stripped)
+            continue
+        key, val = clean.split(":", 1)
         key = key.strip()
         # a key the gate does not know is still a claim the README is making,
         # so it is returned and reported, not silently dropped
-        if re.match(r"[A-Za-z_][A-Za-z0-9_]*\Z", key):
-            out[key] = val.strip()
-    return out
+        if not re.match(r"[A-Za-z_][A-Za-z0-9_]*\Z", key):
+            problems.append("README census contains malformed key %r" % key)
+            continue
+        if key in out:
+            problems.append("README census defines duplicate key `%s`" % key)
+            continue
+        out[key] = val.strip()
+    return out, problems
+
+
+def parse_census_block(text):
+    """The dict inside the audit-census block, or None when absent/malformed."""
+    status, seg, _span = _locate_census_block(text)
+    if status != "ok":
+        return None
+    block, _problems = _parse_census_segment(seg)
+    return block
 
 
 def readme_expected(c, cites):
@@ -683,17 +1016,21 @@ def readme_violations(root, c, readme_text=None):
             return ["README.md is missing — its soundness claims cannot be audited"]
         with open(path, "r", encoding="utf-8") as fh:
             readme_text = fh.read()
-    block = parse_census_block(readme_text)
-    if block is None:
+    status, seg_or_reason, _span = _locate_census_block(readme_text)
+    if status == "absent":
         return [
             "README.md has no `%s` census block: its soundness claims are unpinned "
             "prose that no CI step can check" % CENSUS_BEGIN
         ]
+    if status == "malformed":
+        return ["README.md has a malformed `%s` census block: %s"
+                % (CENSUS_BEGIN, seg_or_reason)]
+    block, problems = _parse_census_segment(seg_or_reason)
     cites = readme_citations(readme_text)
     exp = readme_expected(c, cites)
     universe = citation_universe(c)
     full_names = sorted({d.full for d in c["decls"] if d.full})
-    v = []
+    v = list(problems)
     for key in CENSUS_KEYS:
         if key not in block:
             v.append("README census is missing key `%s`" % key)
@@ -724,48 +1061,91 @@ def readme_violations(root, c, readme_text=None):
 # adjacent census (declaration file + line), never against a text guess.
 
 FORECAST_REL = os.path.join("forecasts", "forecast_table.md")
-_FORECAST_CITE_RE = re.compile(r"`(Economy/[A-Za-z0-9_]+\.lean):([0-9]+)`")
-_MD_TOKEN_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_.]*)`")
+_FORECAST_CITE_RE = re.compile(r"`((?:Economy(?:/[A-Za-z0-9_]+)*)\.lean):([0-9]+)`")
+_FORECAST_ANY_CITE_RE = re.compile(r"`((?:Economy(?:/[A-Za-z0-9_]+)*)\.lean)(?::([0-9]+))?`")
+_MD_TOKEN_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_.']*)`")
 _MD_PARAGRAPH_STOP_RE = re.compile(r"^\s*$|^#|^\s*\|")
+_MD_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
+
+
+def _decl_name_variants(d):
+    """Leaf, full name, and every namespace-qualified suffix of `d`."""
+    variants = set()
+    if d.name:
+        variants.add(d.name)
+    if d.full:
+        parts = d.full.split(".")
+        for k in range(len(parts)):
+            variants.add(".".join(parts[k:]))
+    return variants
+
+
+def _forecast_citations(md_text, numbered_only=False):
+    """Extract numbered (and optionally unnumbered) file citations with context tokens."""
+    lines = md_text.splitlines()
+    rx = _FORECAST_CITE_RE if numbered_only else _FORECAST_ANY_CITE_RE
+    out = []
+    fence_char = None
+    fence_len = 0
+    for i, line in enumerate(lines):
+        if fence_char is None:
+            m_open = _MD_FENCE_OPEN_RE.match(line)
+            if m_open and not (m_open.group(1)[0] == "`" and "`" in m_open.group(2)):
+                fence_char = m_open.group(1)[0]
+                fence_len = len(m_open.group(1))
+                continue
+        else:
+            m_close = _MD_FENCE_CLOSE_RE.match(line)
+            if m_close and m_close.group(1)[0] == fence_char and len(m_close.group(1)) >= fence_len:
+                fence_char = None
+                fence_len = 0
+            continue
+        prev_end = 0
+        for m in rx.finditer(line):
+            segment = line[prev_end:m.start()]
+            toks = [t for t in _MD_TOKEN_RE.findall(segment)
+                    if "/" not in t and not t.endswith(".lean")]
+            # Only walk upward for the first citation on a non-bullet continuation line.
+            if not toks and prev_end == 0 and not _MD_LIST_ITEM_RE.match(line):
+                j = i - 1
+                while not toks and j >= 0 and not _MD_PARAGRAPH_STOP_RE.search(lines[j]) \
+                        and not _FORECAST_ANY_CITE_RE.search(lines[j]):
+                    toks = [t for t in _MD_TOKEN_RE.findall(lines[j])
+                            if "/" not in t and not t.endswith(".lean")]
+                    if _MD_LIST_ITEM_RE.match(lines[j]):
+                        break
+                    j -= 1
+            cited_line = int(m.group(2)) if m.group(2) is not None else None
+            out.append((i + 1, m.group(1), cited_line, toks))
+            prev_end = m.end()
+    return out
 
 
 def forecast_citation_contexts(md_text):
     """Every numbered citation in the table, with the names around it.
 
     Returns [(md_line, rel_file, cited_line, [tokens, ...]), ...]. Tokens
-    are identifier-shaped backticked names: those on the citation's own
-    line before the citation come first — the Receipts bullets cite their
-    leftmost name (`ModelCalibration` before the `gK`/`costSavings` field
-    mentions) — and when a wrapped citation carries none on its own line,
-    the walk goes up to the nearest line with any tokens, stopping at a
-    blank line, heading, table row, or another citation so context cannot
+    are identifier-shaped backticked names: those between the previous citation
+    and this citation on the same line come first — preventing an earlier
+    citation on the same line from masking a broken later one — and when a
+    wrapped citation on a continuation line carries none on its own line, the
+    walk goes up to the nearest line with any tokens, stopping at a blank line,
+    heading, table row, list boundary, or another citation so context cannot
     leak between receipts.
     """
-    lines = md_text.splitlines()
-    out = []
-    for i, line in enumerate(lines):
-        for m in _FORECAST_CITE_RE.finditer(line):
-            toks = [t for t in _MD_TOKEN_RE.findall(line[:m.start()])
-                    if "/" not in t and not t.endswith(".lean")]
-            j = i - 1
-            while not toks and j >= 0 and not _MD_PARAGRAPH_STOP_RE.search(lines[j]) \
-                    and not _FORECAST_CITE_RE.search(lines[j]):
-                toks = [t for t in _MD_TOKEN_RE.findall(lines[j])
-                        if "/" not in t and not t.endswith(".lean")]
-                j -= 1
-            out.append((i + 1, m.group(1), int(m.group(2)), toks))
-    return out
+    return _forecast_citations(md_text, numbered_only=True)
 
 
 def forecast_violations(root, c, md_text=None):
-    """Do the published forecast table's file:line receipts still point true?
+    """Do the published forecast table's file[:line] receipts still point true?
 
-    A citation passes when the census measures one of its context names as
-    a declaration on the cited line of the cited file. Every failure says
-    where the named declaration actually lives, because that is the repair
-    the next editor needs. An absent table is not a violation: the gate
-    pins citations the repository publishes, and certifies nothing about
-    a carrier it has removed.
+    A numbered citation passes when the census measures one of its context
+    names as a declaration on the cited line of the cited file. An unnumbered
+    file citation with context names passes when one of those names is declared
+    in the cited file. Every failure says where the named declaration actually
+    lives, because that is the repair the next editor needs. An absent table is
+    not a violation: the gate pins citations the repository publishes, and
+    certifies nothing about a carrier it has removed.
     """
     path = os.path.join(root, FORECAST_REL)
     if md_text is None:
@@ -773,22 +1153,39 @@ def forecast_violations(root, c, md_text=None):
             return []
         with open(path, "r", encoding="utf-8") as fh:
             md_text = fh.read()
-    live = {}   # (file, line) -> names declared there
-    where = {}  # name -> [(file, line), ...]
+    live = {}       # (file, line) -> names declared there
+    in_file = {}    # file -> names declared anywhere in that file
+    where = {}      # name -> [(file, line), ...]
     for d in c["decls"]:
         here = live.setdefault((d.file, d.line), set())
-        if d.name:
-            here.add(d.name)
-            where.setdefault(d.name, []).append((d.file, d.line))
-        if d.full:
-            here.add(d.full)
-            where.setdefault(d.full, []).append((d.file, d.line))
+        file_names = in_file.setdefault(d.file, set())
+        for nm in _decl_name_variants(d):
+            here.add(nm)
+            file_names.add(nm)
+            where.setdefault(nm, []).append((d.file, d.line))
     files = {d.file for d in c["decls"]}
     v = []
-    for md_line, rel, cited, toks in forecast_citation_contexts(md_text):
+    for md_line, rel, cited, toks in _forecast_citations(md_text, numbered_only=False):
         if rel not in files:
             v.append("%s:%d cites %s, which holds no Lean declarations"
                      % (FORECAST_REL, md_line, rel))
+            continue
+        if cited is None:
+            if not toks or any(t in in_file.get(rel, ()) for t in toks):
+                continue
+            home = None
+            for t in toks:
+                homes = where.get(t)
+                if homes:
+                    home = (t, homes[0])
+                    break
+            if home is None:
+                v.append("%s:%d cites %s for `%s`, none of which is a live declaration"
+                         % (FORECAST_REL, md_line, rel, "` or `".join(toks)))
+            else:
+                name, (hfile, hline) = home
+                v.append("%s:%d cites `%s` in %s, but the corpus measures it at %s:%d"
+                         % (FORECAST_REL, md_line, name, rel, hfile, hline))
             continue
         if any(t in live.get((rel, cited), ()) for t in toks):
             continue
@@ -861,6 +1258,34 @@ def strip_yaml_comments(text):
     return "".join(out)
 
 
+_BLOCK_SCALAR_RE = re.compile(r":\s*[|>](?:[+-][1-9]?|[1-9][+-]?)?\s*(?:#.*)?$")
+_RUN_KEY_RE = re.compile(r"^([ \t]*)(?:-[ \t]+)?run:[ \t]*(.*)$")
+_STEP_ITEM_RE = re.compile(r"^([ \t]*)-(?:[ \t]+(.*)|[ \t]*)$")
+_STEPS_KEY_RE = re.compile(r"^([ \t]*)steps:[ \t]*(?:#.*)?$")
+_TIMEOUT_KEY_RE = re.compile(
+    r"^[ \t]*(?:-[ \t]+)?timeout-minutes:[ \t]*([1-9][0-9]*)[ \t]*(?:#.*)?$",
+    re.M,
+)
+_CONTINUE_ON_ERROR_RE = re.compile(
+    r"^[ \t]*(?:-[ \t]+)?continue-on-error:[ \t]*['\"]?(?:true|yes)['\"]?[ \t]*(?:#.*)?$",
+    re.M | re.I,
+)
+_RM_RF_RE = re.compile(
+    r"\brm\b[^\n;&|]*(?:-[A-Za-z]*r[A-Za-z]*f[A-Za-z]*|-[A-Za-z]*f[A-Za-z]*r[A-Za-z]*"
+    r"|(?:-[A-Za-z]*r[A-Za-z]*|--recursive)\s+(?:-[A-Za-z]*f[A-Za-z]*|--force)"
+    r"|(?:-[A-Za-z]*f[A-Za-z]*|--force)\s+(?:-[A-Za-z]*r[A-Za-z]*|--recursive))"
+)
+_OR_SWALLOW_RE = re.compile(r"\|\|\s*(true\b|:(?=\s|$|[;&|)]))")
+_CHECKOUT_USES_RE = re.compile(r"^[ \t]*(?:-[ \t]+)?uses:[ \t]*['\"]?actions/checkout\b", re.M)
+_PERSIST_FALSE_RE = re.compile(r"^[ \t]*persist-credentials:[ \t]*false\b", re.M)
+_CLEAN_FALSE_RE = re.compile(r"^[ \t]*clean:[ \t]*false\b", re.M)
+
+
+def _step_label(block):
+    label = re.search(r"-?\s*name:\s*(.+)", block)
+    return label.group(1).strip()[:70] if label else block.splitlines()[0].strip()[:70]
+
+
 def ci_violations(root, text=None):
     path = ci_path_of(root)
     if text is None:
@@ -869,23 +1294,26 @@ def ci_violations(root, text=None):
         with open(path, "r", encoding="utf-8") as fh:
             text = fh.read()
     text = strip_yaml_comments(text)
+    blocks = step_blocks(text)
+    steps = run_steps(text)
+    all_runs = "\n".join(steps)
     v = []
     for token, why in CI_CHECK_TOKENS:
-        if token not in text:
+        if token not in all_runs:
             v.append("ci.yml: %s (missing token %r)" % (why, token))
-    for m in re.finditer(r"^\s*(.*rm\s+-rf[^\n]*)$", text, re.M):
-        stmt = m.group(1).strip()
-        if "cache" in stmt or ".lake/packages" in stmt:
-            v.append("ci.yml: destructive cache command writes through symlinks: %s" % stmt)
-    # `|| true` is only a swallowed verdict when the command it guards is one
+    for line in text.splitlines():
+        if _RM_RF_RE.search(line) and ("cache" in line or ".lake/packages" in line):
+            v.append("ci.yml: destructive cache command writes through symlinks: %s" % line.strip())
+    # `|| true` / `|| :` is only a swallowed verdict when the command it guards is one
     # that decides soundness; `git fetch ... || true` is a retry.
     for num, line in enumerate(text.splitlines(), start=1):
-        if re.search(r"\|\|\s*true", line) and is_gate_step(line):
-            v.append("ci.yml:%d: `|| true` swallows a gate failure: %s"
-                     % (num, line.strip()[:90]))
-    if re.search(r"continue-on-error:\s*true", text):
+        m_or = _OR_SWALLOW_RE.search(line)
+        if m_or and is_gate_step(line):
+            v.append("ci.yml:%d: `|| %s` swallows a gate failure: %s"
+                     % (num, m_or.group(1), line.strip()[:90]))
+    if _CONTINUE_ON_ERROR_RE.search(text):
         v.append("ci.yml: continue-on-error makes the audit advisory")
-    if "lake exe cache get" in text and not cache_get_guarded(text):
+    if "lake exe cache get" in all_runs and not cache_get_guarded(text):
         v.append(
             "ci.yml: `lake exe cache get` runs without a symlink preflight; when "
             ".lake/packages/* are symlinks it writes through into the machine-wide cache"
@@ -900,41 +1328,42 @@ def ci_violations(root, text=None):
             "burned the whole job ceiling in run 43527300771. Build in a step "
             "that probes .lake/packages first."
         )
-    if "persist-credentials: false" not in text:
-        v.append("ci.yml: actions/checkout must not persist credentials")
     # On self-hosted Lean runners sharing one workspace across jobs and runs,
     # default `actions/checkout` (`clean: true`) runs `git clean -ffdx` and
     # wipes `.lake/build` and `.lake/packages` on every job — forcing a cold
     # rebuild of all 29 modules that hit the 600s build cap on twelve straight
-    # runs (44992534963..46215126672). Every checkout step must set
-    # `clean: false` so incremental `.olean` artifacts survive across jobs.
-    for block in step_blocks(text):
-        if "actions/checkout" not in block:
-            continue
-        if not re.search(r"^\s*clean:\s*false\b", block, re.M):
-            label = re.search(r"- name:\s*(.+)", block)
+    # runs (44992534963..46215126672). Every checkout step must set both
+    # `persist-credentials: false` and `clean: false`.
+    checkout_blocks = [b for b in blocks if _CHECKOUT_USES_RE.search(b)]
+    if not checkout_blocks and not _PERSIST_FALSE_RE.search(text):
+        v.append("ci.yml: actions/checkout must not persist credentials")
+    for block in checkout_blocks:
+        if not _PERSIST_FALSE_RE.search(block):
+            v.append("ci.yml: actions/checkout must not persist credentials: %s"
+                     % _step_label(block))
+        if not _CLEAN_FALSE_RE.search(block):
             v.append(
                 "ci.yml: actions/checkout without `clean: false` runs "
                 "`git clean -ffdx` and wipes .lake/build on every job: %s"
-                % (label.group(1).strip()[:70] if label else block.splitlines()[0][:70])
+                % _step_label(block)
             )
-    if "timeout-minutes" not in text:
+    if not _TIMEOUT_KEY_RE.search(text):
         v.append("ci.yml: no timeout-minutes, so a wedged build pins the runner")
-    if "--verify-kernel" in text and "--slot-wait" not in text \
-            and "--no-slot" not in text:
+    if "--verify-kernel" in all_runs and "--slot-wait" not in all_runs \
+            and "--no-slot" not in all_runs:
         v.append(
             "ci.yml: the kernel pass takes no stance on the build slot. On the "
             "estate runner give it --slot-wait, or a host busy with other lanes' "
             "builds makes the gate red for queueing; off-estate, --no-slot says "
             "there is no slot table to ask."
         )
-    for step in run_steps(text):
+    for step in steps:
         if not is_gate_step(step):
             continue
-        if len(step.strip().splitlines()) > 1 and "set -euo pipefail" not in step:
-            first = step.strip().splitlines()[0]
+        non_empty = [ln for ln in step.splitlines() if ln.strip()]
+        if len(non_empty) > 1 and "set -euo pipefail" not in step:
             v.append("ci.yml: multi-line gate step without `set -euo pipefail`, so a "
-                     "failing command before the last one is not fatal: %s" % first[:60])
+                     "failing command before the last one is not fatal: %s" % non_empty[0][:60])
         # Backticks inside double quotes are still command substitution in bash,
         # so a "we are skipping this" message can quietly run the very command
         # the step exists to guard.
@@ -949,23 +1378,23 @@ def ci_violations(root, text=None):
     # in a row. A step that runs a soundness-deciding command must carry its own
     # `timeout-minutes` so it reports its own name and the run keeps the
     # verdicts of the steps that already passed.
-    for block in step_blocks(text):
-        if not is_gate_step(block):
+    for block in blocks:
+        block_runs = "\n".join(_extract_run_bodies(block))
+        if not is_gate_step(block_runs):
             continue
-        if "timeout-minutes" in block:
+        if _TIMEOUT_KEY_RE.search(block):
             continue
-        label = re.search(r"- name:\s*(.+)", block)
         v.append("ci.yml: gate step has no step-level timeout-minutes, so a slow "
                  "command here is cancelled by the job ceiling and discards the "
-                 "verdicts of every other step: %s"
-                 % (label.group(1).strip()[:70] if label else block.splitlines()[0][:70]))
+                 "verdicts of every other step: %s" % _step_label(block))
     # And the kernel pass's third answer must be named in the workflow: a run
     # that could not ask the kernel is a retry, not an indictment of 80 theorems.
-    for block in step_blocks(text):
-        if "audit_axioms.py" not in block or "--verify-kernel" not in block:
+    for block in blocks:
+        block_runs = "\n".join(_extract_run_bodies(block))
+        if "audit_axioms.py" not in block_runs or "--verify-kernel" not in block_runs:
             continue
-        if "-eq 75" not in block and "-eq ${rc}" not in block \
-                and "eq 75" not in block:
+        if "-eq 75" not in block_runs and "-eq ${rc}" not in block_runs \
+                and "eq 75" not in block_runs:
             v.append("ci.yml: the kernel gate does not name exit 75. A kernel pass "
                      "that could not ask every declaration on a busy host is "
                      "incomplete, and a reader must be able to tell that apart "
@@ -973,60 +1402,168 @@ def ci_violations(root, text=None):
     return v
 
 
-def step_blocks(text):
-    """The YAML step blocks, as lists of lines, in file order.
+def _line_indent(line):
+    return len(line) - len(line.lstrip(" "))
 
-    Deliberately textual rather than a YAML parse: this gate must run on a host
-    with no pyyaml, and the shape it cares about (`- name:` / `- uses:` at the
-    step indent, until the next step) is stable. The returned blocks include
-    each step's own keys, which is where `timeout-minutes` for a step lives.
+
+def step_blocks(text):
+    """The YAML step blocks across all jobs, in file order.
+
+    Indentation-aware textual parser (no pyyaml dependency): finds every
+    `steps:` sequence regardless of indent depth or leading step key
+    (`- name:`, `- uses:`, `- run:`, `- id:`, `- if:`, bare `-`), and keeps
+    multi-line block scalars (`run: |`, `|-`, `>`, etc.) intact so lines inside
+    shell scripts cannot split a step.
     """
     blocks = []
+    in_steps = False
+    steps_indent = -1
+    step_indent = None
     cur = None
+    in_scalar = False
+    scalar_key_indent = -1
+    scalar_content_indent = None
+
+    def flush():
+        nonlocal cur
+        if cur:
+            blocks.append("\n".join(cur))
+            cur = None
+
     for line in text.splitlines():
-        if re.match(r"^      - (name|uses):", line):
-            if cur:
-                blocks.append(cur)
-            cur = [line]
-        elif cur is not None:
-            if re.match(r"^    [a-zA-Z_]+:", line) or re.match(r"^  \S", line):
-                blocks.append(cur)
-                cur = None
-            else:
+        stripped = line.strip()
+        if not stripped:
+            if cur is not None:
                 cur.append(line)
-    if cur:
-        blocks.append(cur)
-    return ["\n".join(b) for b in blocks]
+            continue
+        indent = _line_indent(line)
+        if in_scalar:
+            if scalar_content_indent is None:
+                if indent > scalar_key_indent:
+                    scalar_content_indent = indent
+                    cur.append(line)
+                    continue
+                in_scalar = False
+            else:
+                if indent >= scalar_content_indent:
+                    cur.append(line)
+                    continue
+                in_scalar = False
+
+        if in_steps:
+            m_item = _STEP_ITEM_RE.match(line)
+            if indent < steps_indent or (indent == steps_indent and not m_item):
+                flush()
+                in_steps = False
+                step_indent = None
+            elif m_item and (step_indent is None or indent == step_indent):
+                flush()
+                step_indent = indent
+                cur = [line]
+                rest = (m_item.group(2) or "").strip()
+                if rest and _BLOCK_SCALAR_RE.search(rest):
+                    in_scalar = True
+                    scalar_key_indent = line.index(rest[0], indent + 1)
+                    scalar_content_indent = None
+                continue
+            elif cur is not None:
+                cur.append(line)
+                if _BLOCK_SCALAR_RE.search(line):
+                    in_scalar = True
+                    scalar_key_indent = indent
+                    scalar_content_indent = None
+                continue
+
+        m_steps = _STEPS_KEY_RE.match(line)
+        if m_steps:
+            flush()
+            in_steps = True
+            steps_indent = len(m_steps.group(1))
+            step_indent = None
+            in_scalar = False
+            scalar_content_indent = None
+
+    flush()
+    return blocks
+
+
+def _extract_run_bodies(text):
+    """Extract every `run:` command body (multi-line block scalar or single-line)."""
+    bodies = []
+    lines = text.splitlines()
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
+        m = _RUN_KEY_RE.match(line)
+        if not m:
+            i += 1
+            continue
+        val = m.group(2).strip()
+        key_col = line.index("run:", len(m.group(1)))
+        if re.match(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$", val):
+            i += 1
+            content_indent = None
+            chunk = []
+            while i < n:
+                sub = lines[i]
+                if not sub.strip():
+                    chunk.append("")
+                    i += 1
+                    continue
+                sub_indent = _line_indent(sub)
+                if content_indent is None:
+                    if sub_indent <= key_col:
+                        break
+                    content_indent = sub_indent
+                elif sub_indent < content_indent:
+                    break
+                chunk.append(sub[content_indent:])
+                i += 1
+            while chunk and not chunk[-1]:
+                chunk.pop()
+            if chunk:
+                bodies.append("\n".join(chunk) + "\n")
+            continue
+        if val:
+            if val[0] in ("'", '"') and len(val) >= 2 and val[-1] == val[0]:
+                val = val[1:-1]
+            bodies.append(val)
+        i += 1
+    return bodies
 
 
 def cache_get_guarded(text):
     """True when no `lake exe cache get` can run against a symlinked prefix.
 
-    Two shapes are protected. The old one: the step itself probes the package
-    dirs for symlinks (`-L` plus a LINKED decision) and seeds only on a real
-    directory. The new one: the step first runs scripts/warm_cache.py, whose
-    contract is to bind the estate generation and REFUSE when it cannot prove
-    the bind safe, so the fetch sits on the refusal branch and runs only where
-    nothing is symlinked. Anything else is unprotected.
+    Two shapes are protected inside the SAME step's `run:` body:
+    1. Symlink preflight (`[ -L ... ]` plus a `LINKED` guard).
+    2. `scripts/warm_cache.py` bind/refusal guard.
 
-    A fetch living outside any step body is also unprotected: it would be a
-    top-level key or a comment we failed to see, and guessing is not a guard.
+    A fetch inside a step whose guard only appears in `- name:` (not in `run:`),
+    or a fetch outside any step's `run:` body, is unprotected.
     """
     blocks = step_blocks(text)
+    guarded_count = 0
     for block in blocks:
-        if "lake exe cache get" not in block:
+        block_runs = "\n".join(_extract_run_bodies(block))
+        hits = block_runs.count("lake exe cache get")
+        if not hits:
             continue
-        upper = block.upper()
-        probed = re.search(r"\[\s*-L\s", block) and "LINKED" in upper
+        upper = block_runs.upper()
+        probed = re.search(r"\[\s*-L\s", block_runs) and "LINKED" in upper
         bound = "WARM_CACHE.PY" in upper
         if not (probed or bound):
             return False
-    outside = sum(block.count("lake exe cache get") for block in blocks)
-    return outside == len(re.findall(r"lake exe cache get", text))
+        guarded_count += hits
+    all_runs = "\n".join(_extract_run_bodies(text))
+    total_run_hits = all_runs.count("lake exe cache get")
+    if total_run_hits == 0:
+        return "lake exe cache get" not in text
+    return guarded_count == total_run_hits
 
 
 def run_steps(text):
-    return re.findall(r"run:\s*\|\n((?:[ \t]+[^\n]*\n)+)", text)
+    return _extract_run_bodies(text)
 
 
 # --------------------------------------------------------------------------
@@ -1091,7 +1628,8 @@ DOC_RELS = (GUIDE_REL, "README.md", "REFERENCES.md", FORECAST_REL)
 #: A fenced block or an inline code span is a command; a sentence is prose.
 #: Splitting them this way is what keeps "does this change make the math
 #: clearer" out of the Makefile and `sorry: 0` out of the count leg.
-_MD_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_MD_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_MD_FENCE_CLOSE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})[ \t]*$")
 _MD_INLINE_CODE_RE = re.compile(r"`([^`\n]*)`")
 _LAKE_BUILD_RE = re.compile(r"\blake\s+build\s+(\S+)")
 _MAKE_RE = re.compile(r"(?<![A-Za-z0-9_])make\s+([A-Za-z][A-Za-z0-9_.-]*)")
@@ -1121,7 +1659,7 @@ _MD_COUNT_RE = re.compile(
 #: failure-mode bullet's label.
 _SPINE_ROW_RE = re.compile(r"^\s*\|\s*`([A-Za-z_][A-Za-z0-9_]*)`\s*\|")
 _SPINE_BULLET_RE = re.compile(r"^\s*[-*]\s*`([A-Za-z_][A-Za-z0-9_]*)`\s*[—–-]")
-_SPINE_DECL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+_SPINE_DECL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.']*$")
 _HARD_RULE_HEADING_RE = re.compile(r"^#{1,6}\s.*hard rule", re.I)
 _HARD_RULE_ITEM_RE = re.compile(r"^\s*(\d+)\.\s")
 _HEADING_RE = re.compile(r"^#{1,6}\s")
@@ -1137,21 +1675,29 @@ def split_markdown(text):
     """(prose_lines, command_lines) as lists of `(line_no, line)`.
 
     Fenced blocks and inline code spans are commands: they are what a reader
-    copies. Everything else is prose: what a reader believes. Prose lines keep
-    their code spans — the spine table's module names ARE backticked — and a
-    leg that wants the sentence without its commands calls `strip_inline_code`.
-    Line numbers are kept on both sides so a violation names a place, and a
-    fence delimiter counts as a command line so an odd fence cannot shift the
-    numbering.
+    copies. Everything else is prose: what a reader believes. Follows
+    CommonMark fence matching (same fence character, closing length >= opening
+    length, no info string on closing fences) so nested/mismatched fences
+    cannot misclassify prose as code or vice versa.
     """
     prose, cmds = [], []
-    fence = False
+    fence_char = None
+    fence_len = 0
     for no, line in enumerate(text.splitlines(), start=1):
-        if _MD_FENCE_RE.match(line):
-            fence = not fence
-            cmds.append((no, line))
-            continue
-        if fence:
+        if fence_char is None:
+            m_open = _MD_FENCE_OPEN_RE.match(line)
+            if m_open and not (m_open.group(1)[0] == "`" and "`" in m_open.group(2)):
+                fence_char = m_open.group(1)[0]
+                fence_len = len(m_open.group(1))
+                cmds.append((no, line))
+                continue
+        else:
+            m_close = _MD_FENCE_CLOSE_RE.match(line)
+            if m_close and m_close.group(1)[0] == fence_char and len(m_close.group(1)) >= fence_len:
+                fence_char = None
+                fence_len = 0
+                cmds.append((no, line))
+                continue
             cmds.append((no, line))
             continue
         for span in _MD_INLINE_CODE_RE.finditer(line):
@@ -1165,14 +1711,46 @@ def strip_inline_code(line):
     return _MD_INLINE_CODE_RE.sub(" ", line)
 
 
+def _lake_targets_from_text_regex(text):
+    """Fallback TOML target extractor when `tomllib` is unavailable."""
+    names = set()
+    section = None
+    in_defaults = False
+    for raw_line in text.splitlines():
+        line = re.sub(r"#.*$", "", raw_line).strip()
+        if not line:
+            continue
+        if in_defaults:
+            names.update(re.findall(r"""["']([^"']+)["']""", line))
+            if "]" in line:
+                in_defaults = False
+            continue
+        m = re.match(r"^\[\[([A-Za-z_]+)\]\]$", line)
+        if m:
+            section = m.group(1)
+            continue
+        if re.match(r"^\[[^\]]+\]$", line):
+            section = None
+            continue
+        m = re.match(r"""^name\s*=\s*["']([^"']+)["']$""", line)
+        if m and section in ("lean_lib", "lean_exe"):
+            names.add(m.group(1))
+        m = re.match(r"^defaultTargets\s*=\s*\[(.*)$", line)
+        if m:
+            rest = m.group(1)
+            names.update(re.findall(r"""["']([^"']+)["']""", rest))
+            if "]" not in rest:
+                in_defaults = True
+    return names
+
+
 def lake_targets(root):
     """Target names `lakefile.toml` declares, as a set.
 
     Returns `(None, reason)` when there is no parsed authority to check a
     build command against: a leg that cannot resolve a name says so instead of
-    certifying it. `[[lean_lib]]` / `[[lean_exe]]` names and `defaultTargets`
-    are what `lake build <bare-name>` can mean; the TOML is read by regex
-    because this gate runs on a stock `python3` with no `tomllib` (3.11+).
+    certifying it. Uses stdlib `tomllib` (Python 3.11+) when available and
+    falls back to a comment-/multiline-aware regex parser otherwise.
     """
     path = os.path.join(root, "lakefile.toml")
     if not os.path.isfile(path):
@@ -1180,39 +1758,49 @@ def lake_targets(root):
             return None, "lakefile.lean (the DSL form) is not parsed by this leg"
         return None, "no lakefile.toml at %s" % root
     text = read_text(path)
-    names = set()
-    section = None
-    for line in text.splitlines():
-        m = re.match(r"\s*\[\[([A-Za-z_]+)\]\]\s*$", line)
-        if m:
-            section = m.group(1)
-            continue
-        if re.match(r"\s*\[[^\]]+\]\s*$", line):
-            section = None
-            continue
-        m = re.match(r'\s*name\s*=\s*"([^"]+)"\s*$', line)
-        if m and section in ("lean_lib", "lean_exe"):
-            names.add(m.group(1))
-        m = re.match(r"\s*defaultTargets\s*=\s*\[([^\]]*)\]", line)
-        if m:
-            names.update(re.findall(r'"([^"]+)"', m.group(1)))
-    return names, ""
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            return None, "lakefile.toml is invalid TOML: %s" % exc
+        names = set()
+        defaults = data.get("defaultTargets")
+        if isinstance(defaults, list):
+            names.update(x for x in defaults if isinstance(x, str) and x)
+        for key in ("lean_lib", "lean_exe"):
+            entries = data.get(key)
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"]:
+                        names.add(entry["name"])
+        return names, ""
+    return _lake_targets_from_text_regex(text), ""
 
 
 def make_targets(root):
-    """Rule names the `Makefile` can build, including its `.PHONY` list."""
+    """Rule names the `Makefile` can build, including `.PHONY` and multi-target rules."""
     path = os.path.join(root, "Makefile")
     if not os.path.isfile(path):
         return None
     names = set()
-    for line in read_text(path).splitlines():
-        m = re.match(r"^\.PHONY\s*:?(.*)$", line)
+    for raw_line in read_text(path).splitlines():
+        if raw_line.startswith("\t"):
+            continue
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        m = re.match(r"^\.PHONY\s*:(.*)$", line)
         if m:
             names.update(w for w in m.group(1).split() if w)
             continue
-        m = re.match(r"^([A-Za-z_][A-Za-z0-9_.-]*)\s*:(?!=)", line)
+        m = re.match(r"^([A-Za-z0-9_.\- \t]+?)\s*:(?!=)", line)
         if m:
-            names.add(m.group(1))
+            lhs = m.group(1).strip()
+            if "=" in lhs:
+                continue
+            for tok in lhs.split():
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_.-]*$", tok):
+                    names.add(tok)
     return names
 
 
@@ -1260,10 +1848,15 @@ def guide_violations(root, docs=None, gate_source=None):
 
     # 1. The invariant the whole corpus rests on must still be stated.
     raw = docs[guide_rel]
-    for token in ("sorry", "axiom") + ALLOWED_AXIOMS[:1]:
+    for token in ("sorry", "axiom"):
         if token not in raw:
             v.append("%s no longer states the invariant: the word %r is gone, so "
                      "the sentence the gate enforces has no carrier" % (guide_rel, token))
+    missing_axioms = [ax for ax in ALLOWED_AXIOMS if ax not in raw]
+    if missing_axioms:
+        v.append("%s no longer states the invariant: allowed axiom(s) %s missing, so "
+                 "the sentence the gate enforces has no carrier"
+                 % (guide_rel, ", ".join(repr(a) for a in missing_axioms)))
 
     # 2. `make <target>` / `lake build <target>` are only as good as the file
     #    that declares them. A bare name is checked case-exactly: Lake target
@@ -1323,8 +1916,7 @@ def guide_violations(root, docs=None, gate_source=None):
                 decls = set()
                 for d in scan.decls:
                     if not d.private:
-                        decls.add(d.name)
-                        decls.add(d.full)
+                        decls.update(_decl_name_variants(d))
                 module_decls_cache[name] = decls
             rest = line[m.end():]
             for span in _MD_INLINE_CODE_RE.finditer(rest):
@@ -1394,11 +1986,15 @@ def build_probe_source(names, import_line="import Economy"):
 def _norm_name(s):
     """Kernel-printed declaration name -> the name we asked about.
 
-    Lean 4.35 prints the declaration name in single quotes
+    Lean 4.35 wraps the declaration name in a single pair of quotes
     (`'Economy.foo' depends on axioms: [...]`); older revisions print it bare.
-    No Lean identifier can contain an apostrophe, so stripping the pair is safe.
+    Strip at most one enclosing pair so primed Lean names (`Economy.foo'`,
+    `'Economy.foo''`) retain their trailing apostrophes.
     """
-    return s.strip().strip("'").strip()
+    s = s.strip()
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        s = s[1:-1]
+    return s.strip()
 
 
 def parse_probe_output(output):
@@ -1416,7 +2012,7 @@ def parse_probe_output(output):
             found[_norm_name(s[: -len(NOAX_SUFFIX)])] = []
             continue
         else:
-            m = re.search(r"unknown identifier '([^']+)'", s)
+            m = re.search(r"unknown identifier '([^\s]+)'", s)
             if m:
                 unknown.append(m.group(1))
             elif "error" in s.lower():
@@ -1756,6 +2352,9 @@ def emit_json(path, root, c, report):
         "clean": (not report["violations"]) and not report.get("kernel_lost"),
         "exit_code": report["rc"],
     }
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2, sort_keys=True)
         fh.write("\n")
@@ -1788,13 +2387,17 @@ def write_census_block(root):
         raise SystemExit("README.md not found in %s — refusing to invent its structure" % root)
     with open(path, "r", encoding="utf-8") as fh:
         text = fh.read()
-    begin, end = "# " + CENSUS_BEGIN, "# " + CENSUS_END
-    if begin not in text or end not in text:
+    status, reason, span = _locate_census_block(text)
+    if status == "absent":
         raise SystemExit(
             "README.md carries no `%s` marker; add the census section first, then refresh"
             % CENSUS_BEGIN)
+    if status != "ok":
+        raise SystemExit("README.md carries a malformed `%s` census block: %s"
+                         % (CENSUS_BEGIN, reason))
     block = print_census_block(root)
-    new_text = text[:text.index(begin)] + block + text[text.index(end) + len(end):]
+    lo, hi = span
+    new_text = text[:lo] + block + text[hi:]
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(new_text)
     return block

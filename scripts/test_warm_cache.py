@@ -165,6 +165,22 @@ class Plan(Fixture):
         self.assertEqual(os.readlink(self.link("Cli")), other,
                          "drift must be reported, not silently repointed")
 
+    def test_an_unreadable_symlink_reports_question_mark_not_parent_dir(self):
+        os.makedirs(os.path.dirname(self.link("Cli")), exist_ok=True)
+        os.symlink(os.path.join(self.tmp, "target"), self.link("Cli"))
+        real_readlink = os.readlink
+
+        def boom(_path):
+            raise OSError("unreadable")
+
+        os.readlink = boom
+        try:
+            state, note = W.state_of(self.link("Cli"), self.gen, "Cli")
+        finally:
+            os.readlink = real_readlink
+        self.assertEqual(state, "drift")
+        self.assertIn("symlinked to ?,", note)
+
     def test_a_link_to_the_same_generation_by_another_spelling_is_linked(self):
         """Case-insensitive volumes: `.../plausible` and `Plausible` are one dir.
 

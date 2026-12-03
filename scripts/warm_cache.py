@@ -259,7 +259,9 @@ def state_of(link, gen, spelling):
             raw = os.readlink(link)
         except OSError:
             raw = ""
-        got = raw if os.path.isabs(raw) else os.path.join(os.path.dirname(link), raw)
+        got = ""
+        if raw:
+            got = raw if os.path.isabs(raw) else os.path.join(os.path.dirname(link), raw)
         if got and same_dir(got, target):
             return "linked", "already bound to the generation"
         return "drift", "symlinked to %s, manifest wants %s" % (got or "?", target)

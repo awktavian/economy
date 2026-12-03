@@ -573,9 +573,10 @@ class CiInvariants(Fixture):
         self.assertTrue(any("set -euo pipefail" in v for v in self.ci(text)), self.ci(text))
 
     def test_single_line_step_needs_no_pipefail(self):
-        text = "name: CI\njobs:\n  a:\n    runs-on: [self-hosted, lean]\n    timeout-minutes: 5\n" \
-               "    steps:\n      - run: python3 scripts/audit_axioms.py --check --verify-kernel --no-slot\n" \
-               "      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n          clean: false\n"
+        text = good_ci() + (
+            "      - run: lake build Economy\n"
+            "        timeout-minutes: 10\n"
+        )
         self.assertEqual(self.ci(text), [])
 
     def test_checkout_without_clean_false_is_refused(self):
@@ -1684,6 +1685,391 @@ def _census_of(names):
 class _Decl(object):
     def __init__(self, full):
         self.full = full
+
+
+class HardeningLexicalAndDeclScan(unittest.TestCase):
+    """Pin Lean 4 lexical masking, modifiers, attributes, scopes, and `_root_.`."""
+
+    def test_doc_comment_openers_do_not_self_close(self):
+        # Lean 4 `/--` and `/-!` consume 3 chars before nested comment scanning,
+        # so `/--/` and `/-!/` stay open until a matching `-/`.
+        for opener in ("/--/", "/-!/"):
+            src = "%s sorry -/\ntheorem ok : True := trivial\n" % opener
+            stripped = A.strip_comments(src)
+            self.assertEqual(len(stripped), len(src))
+            scan, _ = A.scan_source("T.lean", src)
+            self.assertEqual(scan.sorry, [], opener)
+
+        # `/---/` consumes `/--` (3 chars) then closes on `-/` (chars 3..4).
+        src_close = "/---/ sorry\n"
+        scan, _ = A.scan_source("T.lean", src_close)
+        self.assertEqual(scan.sorry, [1])
+
+        # Inside an already-open block comment, `/-` and `-/` consume 2 chars.
+        src_nested = "/- /--/ -/ sorry\n"
+        scan, _ = A.scan_source("T.lean", src_nested)
+        self.assertEqual(scan.sorry, [1])
+
+    def test_raw_strings_r_hash_and_legacy_hash_are_masked(self):
+        clean_src = (
+            'def a := r#"sorry "quoted" native_decide"#\n'
+            'def b := r##"contains "# and sorry"##\n'
+            'def c := r"sorry"\n'
+            'def d := #"sorry"#\n'
+            'def e := #[[sorry]]#\n'
+        )
+        stripped = A.strip_comments(clean_src)
+        self.assertEqual(len(stripped), len(clean_src))
+        self.assertEqual(stripped.count("\n"), clean_src.count("\n"))
+        scan, _ = A.scan_source("T.lean", clean_src)
+        self.assertEqual((scan.sorry, scan.native_decide), ([], []))
+
+        # Raw strings have no backslash escapes: `\"#` closes `r#"...`.
+        escaped_close = 'def a := r#"x\\"#\ntheorem bad : P := by sorry\n'
+        scan, _ = A.scan_source("T.lean", escaped_close)
+        self.assertEqual(scan.sorry, [2])
+
+        escaped_close_plain = 'def a := r"x\\" sorry\n'
+        scan, _ = A.scan_source("T.lean", escaped_close_plain)
+        self.assertEqual(scan.sorry, [1])
+
+        # `r` preceded by an identifier character is not a raw-string prefix.
+        ident_r = 'def bar := foo_r#"ok"# + sorry\n'
+        scan, _ = A.scan_source("T.lean", ident_r)
+        self.assertEqual(scan.sorry, [1])
+
+    def test_interpolated_string_holes_stay_live_and_literals_masked(self):
+        # Literal segments stay masked; `{...}` holes stay live.
+        clean = (
+            'def a := s!"sorry {1 + 1} native_decide"\n'
+            'def b := s!"escaped \\{sorry}"\n'
+            'def c := panic! "prose {sorry}"\n'
+        )
+        scan, _ = A.scan_source("T.lean", clean)
+        self.assertEqual((scan.sorry, scan.native_decide), ([], []))
+
+        for case in (
+            'def a := s!"val={sorry}"\n',
+            'def b := m!"val={native_decide}"\n',
+            'def c := f! "val={sorry}"\n',
+            'def d := s!"outer {s!"inner {sorry}"}"\n',
+            'def e := s!"bs \\\\{sorry}"\n',
+            'def f := s!"cmt {/- } -/ sorry}"\n',
+            'def g := s!"str {"}" ++ sorry}"\n',
+            'def h := s!"raw {r#"}"# ++ sorry}"\n',
+            "def k := s!\"chr {'}' ++ sorry}\"\n",
+            'def m := s!"rec {({ a := sorry } : S).a}"\n',
+            'def u := s!"unclosed {sorry\ndef v := "later"\n',
+        ):
+            scan, _ = A.scan_source("T.lean", case)
+            self.assertTrue(scan.sorry or scan.native_decide, case)
+
+    def test_identifier_primes_never_mask_live_code(self):
+        # Two primed identifiers on the same line previously opened a fake char
+        # literal spanning everything between the apostrophes.
+        src = (
+            "namespace Economy\n"
+            "theorem foo' (h1' h2' : P) : Q := by\n"
+            "  exact (h1'.add sorry).add (h2'.mul 1)\n"
+            "theorem bar'' (x'' : Nat) : x'' = x'' := by sorry\n"
+            "def c1 := 'a'\n"
+            "def c2 := '\\n'\n"
+            "def c3 := '\\''\n"
+            "def c4 := '\\x41'\n"
+            "def c5 := '\\u03B1'\n"
+            "end Economy\n"
+        )
+        stripped = A.strip_comments(src)
+        self.assertEqual(len(stripped), len(src))
+        scan, _ = A.scan_source("Economy/Primes.lean", src)
+        self.assertEqual(scan.sorry, [3, 4])
+        names = {d.full for d in scan.decls}
+        self.assertIn("Economy.foo'", names)
+        self.assertIn("Economy.bar''", names)
+        self.assertNotIn("'a'", stripped)
+        self.assertNotIn("'\\u03B1'", stripped)
+
+    def test_root_qualified_bans_and_decide_plus_native_caught(self):
+        src = (
+            "theorem a : P := by _root_.sorry\n"
+            "theorem b : P := _root_.sorryAx P false\n"
+            "theorem c : P := by _root_.native_decide\n"
+            "theorem d : P := by decide +native\n"
+            "theorem e : P := by decide +revert +native\n"
+        )
+        scan, _ = A.scan_source("T.lean", src)
+        self.assertEqual(scan.sorry, [1])
+        self.assertEqual(scan.sorryax, [2])
+        self.assertEqual(scan.native_decide, [3, 4, 5])
+
+    def test_attributed_public_and_multiline_decls_caught(self):
+        src = (
+            "@[inline] axiom bad1 : False\n"
+            "@[simp,\n"
+            "  inline]\n"
+            "axiom bad2 : False\n"
+            "@[simp] theorem fake1 : P := True\n"
+            "public theorem fake2 : P := trivial\n"
+            "theorem fake3\n"
+            "    (x : Nat) : P := True\n"
+            "theorem fake4\n"
+            "    (x : Nat) : P :=\n"
+            "  PUnit\n"
+            "theorem ok_default (h : Prop := True) : Q := by exact rfl\n"
+            '@[inline, extern "c_fn"] opaque ext1 : Nat\n'
+            '@[implemented_by foo] def ext2 : Nat := 0\n'
+        )
+        scan, _ = A.scan_source("T.lean", src)
+        self.assertEqual([nm for nm, _ in scan.axioms], ["bad1", "bad2"])
+        self.assertEqual(scan.placeholders, [5, 6, 8, 11])
+        self.assertEqual(scan.extern, 2)
+
+    def test_root_decl_name_and_unified_scope_stack(self):
+        src = (
+            "namespace Economy.Sub\n"
+            "noncomputable section\n"
+            "theorem inside_anon : P := by rfl\n"
+            "end\n"
+            "section Helper\n"
+            "theorem inside_helper : P := by rfl\n"
+            "end Helper\n"
+            "theorem after_helper : P := by rfl\n"
+            "theorem _root_.top_level_thm : P := by rfl\n"
+            "end Unknown\n"
+            "theorem still_in_sub : P := by rfl\n"
+            "end Sub\n"
+            "theorem back_in_economy : P := by rfl\n"
+            "end Economy\n"
+            "theorem at_root : P := by rfl\n"
+        )
+        scan, _ = A.scan_source("T.lean", src)
+        fulls = {d.name: d.full for d in scan.decls}
+        self.assertEqual(fulls["inside_anon"], "Economy.Sub.inside_anon")
+        self.assertEqual(fulls["inside_helper"], "Economy.Sub.inside_helper")
+        self.assertEqual(fulls["after_helper"], "Economy.Sub.after_helper")
+        self.assertEqual(fulls["top_level_thm"], "top_level_thm")
+        self.assertEqual(fulls["still_in_sub"], "Economy.Sub.still_in_sub")
+        self.assertEqual(fulls["back_in_economy"], "Economy.back_in_economy")
+        self.assertEqual(fulls["at_root"], "at_root")
+
+    def test_primed_names_preserved_in_probe_parsing(self):
+        out = (
+            "'Economy.foo'' depends on axioms: [propext]\n"
+            "Economy.bar' does not depend on any axioms\n"
+            "error: unknown identifier 'Economy.missing''\n"
+        )
+        found, unknown, errors = A.parse_probe_output(out)
+        self.assertEqual(found, {"Economy.foo'": ["propext"], "Economy.bar'": []})
+        self.assertEqual(unknown, ["Economy.missing'"])
+        self.assertEqual(errors, [])
+
+
+class HardeningReadmeForecastAndWorkflow(Fixture):
+    """Pin README census integrity, forecast table context, CI step parsing, and docs."""
+
+    def test_multiple_print_axioms_and_primed_citations(self):
+        text = (
+            "#print axioms Economy.Sub.headline_result\n"
+            "#print axioms Economy.Sub.no_such_second_thm\n"
+            "also `Economy.Sub.foo'`\n"
+        )
+        cites = A.readme_citations(text)
+        self.assertIn("Economy.Sub.headline_result", cites)
+        self.assertIn("Economy.Sub.no_such_second_thm", cites)
+        self.assertIn("Economy.Sub.foo'", cites)
+
+    def test_malformed_census_blocks_refused_in_audit_and_write(self):
+        c = self.census()
+        # Inverted markers (`end` before `begin`)
+        inverted = "# %s\ntheorem_count: 2\n# %s\n" % (A.CENSUS_END, A.CENSUS_BEGIN)
+        self.assertIsNone(A.parse_census_block(inverted))
+        v = A.readme_violations(self.root, c, readme_text=inverted)
+        self.assertTrue(any("malformed" in x and "before" in x for x in v), v)
+        write(os.path.join(self.root, "README.md"), inverted)
+        with self.assertRaises(SystemExit):
+            A.write_census_block(self.root)
+        # README must remain untouched when write_census_block refuses
+        self.assertEqual(A.read_text(os.path.join(self.root, "README.md")), inverted)
+
+        # Duplicate census blocks
+        dup_blocks = self.readme + "\n# %s\n# %s\n" % (A.CENSUS_BEGIN, A.CENSUS_END)
+        self.assertIsNone(A.parse_census_block(dup_blocks))
+        v = A.readme_violations(self.root, c, readme_text=dup_blocks)
+        self.assertTrue(any("malformed" in x and "exactly one" in x for x in v), v)
+        write(os.path.join(self.root, "README.md"), dup_blocks)
+        with self.assertRaises(SystemExit):
+            A.write_census_block(self.root)
+
+        # Duplicate key and unparseable non-comment line inside a census block
+        dup_key = self.readme.replace(
+            "theorem_count: 2", "theorem_count: 2\ntheorem_count: 99\nnot_a_kv_line"
+        )
+        v = A.readme_violations(self.root, c, readme_text=dup_key)
+        self.assertTrue(any("duplicate key `theorem_count`" in x for x in v), v)
+        self.assertTrue(any("malformed line" in x for x in v), v)
+
+    def test_forecast_same_line_bullet_boundary_suffix_and_unnumbered(self):
+        c = self.census()
+        # Same-line second broken citation must not be masked by the first valid one
+        same_line = (
+            "`second_result` (`Economy/Bar.lean:3`) and "
+            "`no_such_thm` (`Economy/Bar.lean:3`)\n"
+        )
+        v = A.forecast_violations(self.root, c, md_text=same_line)
+        self.assertEqual(len(v), 1, v)
+        self.assertIn("no_such_thm", v[0])
+
+        # New bullet without a declaration token must not inherit the prior bullet's token
+        bullets = "- `second_result` is proved\n- (`Economy/Bar.lean:3`)\n"
+        v = A.forecast_violations(self.root, c, md_text=bullets)
+        self.assertEqual(len(v), 1, v)
+        self.assertIn("no named declaration", v[0])
+
+        # Partial namespace suffix & unnumbered file citations
+        ok_md = (
+            "- `Sub.headline_result` — `Economy/Foo.lean:5`\n"
+            "- `Sub.headline_result` — `Economy/Foo.lean` (bridge)\n"
+        )
+        self.assertEqual(A.forecast_violations(self.root, c, md_text=ok_md), [])
+
+        bad_unnumbered = "- `second_result` — `Economy/Foo.lean` (wrong file)\n"
+        v = A.forecast_violations(self.root, c, md_text=bad_unnumbered)
+        self.assertEqual(len(v), 1, v)
+        self.assertIn("Economy/Bar.lean:3", v[0])
+
+    def test_ci_step_parsing_run_scalars_and_bypass_forms(self):
+        # Bare `- run:` gate step without step-level timeout is caught
+        bare_no_timeout = good_ci() + "      - run: lake build Economy\n"
+        v = A.ci_violations(self.root, text=bare_no_timeout)
+        self.assertTrue(any("step-level timeout-minutes" in x for x in v), v)
+
+        # Bare `- run:` with unguarded `lake exe cache get` is caught even right
+        # after a warm_cache.py step (must not merge into previous step!)
+        bare_cache = good_ci() + (
+            "      - name: Warm\n"
+            "        timeout-minutes: 5\n"
+            "        run: python3 scripts/warm_cache.py --apply\n"
+            "      - run: lake exe cache get\n"
+            "        timeout-minutes: 5\n"
+        )
+        v = A.ci_violations(self.root, text=bare_cache)
+        self.assertTrue(any("symlink preflight" in x for x in v), v)
+
+        # Guard word only in `- name:` (not in `run:`) does not guard `lake exe cache get`
+        name_only_guard = good_ci() + (
+            "      - name: Seed via scripts/warm_cache.py\n"
+            "        timeout-minutes: 5\n"
+            "        run: lake exe cache get\n"
+        )
+        v = A.ci_violations(self.root, text=name_only_guard)
+        self.assertTrue(any("symlink preflight" in x for x in v), v)
+
+        # `run: |-` and blank lines inside `run: |` without `set -euo pipefail`
+        chomped_missing_pipefail = good_ci().replace(
+            "        run: |\n          set -euo pipefail\n",
+            "        run: |-\n          echo start\n\n",
+        )
+        v = A.ci_violations(self.root, text=chomped_missing_pipefail)
+        self.assertTrue(any("set -euo pipefail" in x for x in v), v)
+
+        # Backticks inside single-line `run:` double-quoted string
+        single_bt = good_ci() + (
+            '      - run: echo "Skipping `lake exe cache get`" && lake build Economy\n'
+            "        timeout-minutes: 5\n"
+        )
+        v = A.ci_violations(self.root, text=single_bt)
+        self.assertTrue(any("execute as a command" in x for x in v), v)
+
+        # Second job checkout missing `persist-credentials: false`
+        second_checkout = good_ci() + (
+            "  extra:\n"
+            "    runs-on: [self-hosted, lean]\n"
+            "    timeout-minutes: 10\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          clean: false\n"
+        )
+        v = A.ci_violations(self.root, text=second_checkout)
+        self.assertTrue(any("persist credentials" in x for x in v), v)
+
+        # `timeout-minutes: 0`, `continue-on-error: True`, `|| :`, `rm -fr`
+        zero_to = good_ci().replace("timeout-minutes: 30", "timeout-minutes: 0")
+        self.assertTrue(any("step-level timeout-minutes" in x for x in A.ci_violations(self.root, text=zero_to)))
+
+        upper_coe = good_ci().replace("      - name: Build and gate",
+                                      "      - name: Build and gate\n        continue-on-error: True")
+        self.assertTrue(any("continue-on-error" in x for x in A.ci_violations(self.root, text=upper_coe)))
+
+        or_colon = good_ci().replace("--verify-kernel", "--verify-kernel || :")
+        self.assertTrue(any("|| :" in x for x in A.ci_violations(self.root, text=or_colon)))
+
+        rm_fr = good_ci().replace("          python3 scripts",
+                                  "          rm -fr .lake/packages\n          python3 scripts")
+        self.assertTrue(any("destructive cache command" in x for x in A.ci_violations(self.root, text=rm_fr)))
+
+        # Gate tokens appearing only in `- name:` (not in `run:`) are rejected
+        fake_name_gate = (
+            "name: CI\njobs:\n  a:\n    runs-on: [self-hosted, lean]\n"
+            "    timeout-minutes: 10\n    steps:\n"
+            "      - uses: actions/checkout@v4\n        with:\n"
+            "          persist-credentials: false\n          clean: false\n"
+            "      - name: audit_axioms.py --check --verify-kernel --no-slot\n"
+            "        timeout-minutes: 5\n        run: echo ok\n"
+        )
+        v = A.ci_violations(self.root, text=fake_name_gate)
+        self.assertTrue(any("audit_axioms.py" in x for x in v), v)
+
+    def test_split_markdown_lake_make_guide_and_emit_json(self):
+        # CommonMark fence matching: 4-backtick fence not closed by 3 backticks or ~~~
+        md = "````markdown\n```bash\n~~~\n````\nafter\n"
+        prose, cmds = A.split_markdown(md)
+        self.assertEqual([n for n, _ in prose], [5])
+        self.assertEqual(len(cmds), 4)
+
+        # lake_targets: comments, single quotes, multi-line defaultTargets, invalid TOML
+        toml = (
+            "# comment\n"
+            "defaultTargets = [\n"
+            "  'Economy', # inline comment\n"
+            "]\n"
+            "[[lean_exe]]\n"
+            "name = 'Tool' # trailing\n"
+        )
+        write(os.path.join(self.root, "lakefile.toml"), toml)
+        names, why = A.lake_targets(self.root)
+        self.assertEqual((names, why), ({"Economy", "Tool"}, ""))
+        self.assertEqual(A._lake_targets_from_text_regex(toml), {"Economy", "Tool"})
+
+        write(os.path.join(self.root, "lakefile.toml"), "defaultTargets = [unclosed\n")
+        names, why = A.lake_targets(self.root)
+        self.assertIsNone(names)
+        self.assertIn("invalid TOML", why)
+
+        # make_targets: strip `#` comments and parse multi-target rules
+        write(
+            os.path.join(self.root, "Makefile"),
+            ".PHONY: proof census # comment_not_a_target\n"
+            "VAR := ignored_var\n"
+            "alpha beta: proof # rule comment\n"
+            "\t@echo hi\n",
+        )
+        rules = A.make_targets(self.root)
+        self.assertEqual(rules, {"proof", "census", "alpha", "beta"})
+
+        # guide_violations catches removing only `Quot.sound` (not just `propext`)
+        v = A.guide_violations(
+            self.root,
+            docs={"CLAUDE.md": GUIDE.replace(", Quot.sound", "")},
+        )
+        self.assertTrue(any("Quot.sound" in x for x in v), v)
+
+        # emit_json creates missing parent directories
+        c = self.census()
+        _, _, report = A.evaluate(self.root, skip_guide=True)
+        nested = os.path.join(self.root, "nested", "sub", "report.json")
+        A.emit_json(nested, self.root, c, report)
+        self.assertTrue(os.path.isfile(nested))
 
 
 if __name__ == "__main__":

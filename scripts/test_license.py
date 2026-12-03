@@ -88,7 +88,7 @@ class LicensePosture(unittest.TestCase):
         the two surfaces to the same word.
         """
         readme = read(README_PATH)
-        section = re.search(r"^## License\n(.*?)(?=^## )",
+        section = re.search(r"^## License\n(.*?)(?=^## |\Z)",
                             readme, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(section, "README.md lost its '## License' section")
         self.assertIn("MIT", section.group(1),
