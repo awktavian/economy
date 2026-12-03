@@ -662,6 +662,141 @@ theorem gdp_mono_in_β_slope_at_calibrations {t : ℝ} (ht : 0 ≤ t) :
       fromCalibration_calBEA2026_matches_metrFastScenario]
   exact metr_fast_dominates_baseline ht
 
+/-- **B5. Universal calibration-layer TFP envelope (THEOREM).** For every
+    admissible `ModelCalibration` and every time `t`, the bridged scenario's
+    TFP growth rate stays inside `[0, c.costSavings.val]`. This gives the
+    calibration-level envelope directly in terms of `c.costSavings` without
+    requiring hand-authored scenarios; note that the upper ceiling is the
+    calibration's own `costSavings` (0.175 for BEA/Baseline, 0.250 for
+    Pessimistic), not the 7% Goldman anchor, which is exceeded once exposure
+    saturates. -/
+theorem fromCalibration_gA_bounds (c : ModelCalibration) (t : ℝ) :
+    0 ≤ (Scenario.fromCalibration c).gA t ∧
+    (Scenario.fromCalibration c).gA t ≤ c.costSavings.val :=
+  ⟨Scenario.gA_nonneg (Scenario.fromCalibration c) t,
+   Scenario.gA_le_costSavings (Scenario.fromCalibration c) t⟩
+
+/-- **B6. Initial-time TFP rate at `t = 0` (THEOREM).** At `t = 0`,
+    intelligence level is `1`, so task horizon equals `c.H_min` and C4
+    (`exposure_below_saturation`) eliminates the exposure clamp: every
+    calibrated scenario starts strictly positive at
+    `(H_min / H_max) * costSavings` and strictly below its saturation
+    ceiling `costSavings`. -/
+theorem fromCalibration_gA_at_zero (c : ModelCalibration) :
+    (Scenario.fromCalibration c).gA 0 =
+      (c.H_min.val / c.H_max.val) * c.costSavings.val ∧
+    0 < (Scenario.fromCalibration c).gA 0 ∧
+    (Scenario.fromCalibration c).gA 0 < c.costSavings.val := by
+  have hI : intelligenceLevel 0 c.doublingTime = 1 := by
+    unfold intelligenceLevel
+    rw [zero_div, Real.rpow_zero]
+  have hH : taskHorizon (intelligenceLevel 0 c.doublingTime) c.H_min.val = c.H_min.val := by
+    unfold taskHorizon
+    rw [hI, mul_one]
+  have hc4 := exposure_below_saturation c
+  have heq : (Scenario.fromCalibration c).gA 0 =
+      (c.H_min.val / c.H_max.val) * c.costSavings.val := by
+    unfold Scenario.gA Scenario.fromCalibration
+    dsimp only
+    rw [hH, hc4.1]
+  refine ⟨heq, ?_, ?_⟩
+  · rw [heq]
+    exact mul_pos hc4.2.1 c.costSavings.property.1
+  · rw [heq]
+    have hlt := mul_lt_mul_of_pos_right hc4.2.2 c.costSavings.property.1
+    rw [one_mul] at hlt
+    exact hlt
+
+/-- **B7. Multi-channel monotonicity at the calibration layer (THEOREM).**
+    Across any two admissible calibrations sharing `(H_min, H_max)`, raising
+    the capability slope `β_slope`, lowering labor share `α` (raising capital
+    share `1 - α`), raising capital growth `gK`, and raising `costSavings`
+    weakly raises bridged `logGDPDeviation t` for every `t ≥ 0`. -/
+theorem fromCalibration_logGDPDeviation_mono (c1 c2 : ModelCalibration)
+    (hHmin : c1.H_min.val = c2.H_min.val)
+    (hHmax : c1.H_max.val = c2.H_max.val)
+    (hβ : c1.β_slope.val ≤ c2.β_slope.val)
+    (hα : c2.α.val ≤ c1.α.val)
+    (hgK : c1.gK.val ≤ c2.gK.val)
+    (hcost : c1.costSavings.val ≤ c2.costSavings.val)
+    {t : ℝ} (ht : 0 ≤ t) :
+    (Scenario.fromCalibration c1).logGDPDeviation t ≤
+      (Scenario.fromCalibration c2).logGDPDeviation t := by
+  have hTle : c2.doublingTime ≤ c1.doublingTime := by
+    unfold ModelCalibration.doublingTime doublingTimeFromSlope
+    exact div_le_div_of_nonneg_left (Real.log_pos (by norm_num)).le c1.β_slope.property hβ
+  have hgA : (Scenario.fromCalibration c1).gA t ≤ (Scenario.fromCalibration c2).gA t := by
+    unfold Scenario.gA Scenario.fromCalibration
+    dsimp only
+    rw [hHmin, hHmax]
+    have hexp :
+        exposureFromHorizon (taskHorizon (intelligenceLevel t c1.doublingTime) c2.H_min.val)
+          c2.H_max.val ≤
+        exposureFromHorizon (taskHorizon (intelligenceLevel t c2.doublingTime) c2.H_min.val)
+          c2.H_max.val := by
+      have h1 := Scenario.gA_antitone_doublingTime
+        (T := c2.doublingTime) (T' := c1.doublingTime)
+        (H₀ := c2.H_min.val) (Hmax := c2.H_max.val)
+        (cost := 1)
+        c2.doublingTime_pos hTle c2.H_min.property c2.H_max.property (by norm_num) ht
+      rw [mul_one, mul_one] at h1
+      exact h1
+    exact mul_le_mul hexp hcost c1.costSavings.property.1.le (exposureFromHorizon_mem_unit _ _).1
+  have hcap :
+      (1 - c1.α.val) * c1.gK.val ≤ (1 - c2.α.val) * c2.gK.val := by
+    have h1α : 0 ≤ 1 - c1.α.val := by linarith [c1.α.property.2]
+    have h1α_le : 1 - c1.α.val ≤ 1 - c2.α.val := by linarith
+    exact mul_le_mul h1α_le hgK c1.gK.property (by linarith)
+  unfold Scenario.logGDPDeviation
+  change ((Scenario.fromCalibration c1).gA t + (1 - c1.α.val) * c1.gK.val) * t ≤
+    ((Scenario.fromCalibration c2).gA t + (1 - c2.α.val) * c2.gK.val) * t
+  exact mul_le_mul_of_nonneg_right (by linarith) ht
+
+/-- **B8. Pessimistic displacement corner dominates BEA 2026 in log-GDP
+    deviation (THEOREM).** Instantiating B7 at `(calBEA2026, calPessimistic)`
+    proves the qualitative claim in `forecasts/forecast_table.md`: higher
+    cost savings (`0.250 ≥ 0.175`) and lower labor share (`0.55 ≤ 0.60`) at
+    the same METR fast slope put `calPessimistic` weakly above `calBEA2026`
+    for every `t ≥ 0`, completing the three-calibration chain
+    `calBaseline ≤ calBEA2026 ≤ calPessimistic`. -/
+theorem gdp_pessimistic_dominates_bea_at_calibrations {t : ℝ} (ht : 0 ≤ t) :
+    (Scenario.fromCalibration calBEA2026).logGDPDeviation t ≤
+      (Scenario.fromCalibration calPessimistic).logGDPDeviation t := by
+  refine fromCalibration_logGDPDeviation_mono calBEA2026 calPessimistic
+    rfl rfl (le_refl _) ?_ (le_refl _) ?_ ht
+  · show (55 : ℝ) / 100 ≤ 6 / 10
+    norm_num
+  · show (175 : ℝ) / 1000 ≤ 250 / 1000
+    norm_num
+
+/-- **B8-strict. Strict log-GDP dominance of `calPessimistic` over
+    `calBEA2026` for every `t > 0` (THEOREM).** Because the capital-share
+    term `(1 - α) * gK` rises strictly from `0.0012` to `0.00135` while TFP
+    growth is weakly larger (`0.250 ≥ 0.175`), the bridged `logGDPDeviation`
+    is strictly higher at every positive horizon `t > 0`. -/
+theorem gdp_pessimistic_strictly_dominates_bea_at_calibrations {t : ℝ} (ht : 0 < t) :
+    (Scenario.fromCalibration calBEA2026).logGDPDeviation t <
+      (Scenario.fromCalibration calPessimistic).logGDPDeviation t := by
+  have hgA : (Scenario.fromCalibration calBEA2026).gA t ≤
+      (Scenario.fromCalibration calPessimistic).gA t := by
+    unfold Scenario.gA Scenario.fromCalibration
+    dsimp only
+    apply mul_le_mul_of_nonneg_left
+    · show (175 : ℝ) / 1000 ≤ 250 / 1000
+      norm_num
+    · exact (exposureFromHorizon_mem_unit _ _).1
+  have hcap :
+      (1 - calBEA2026.α.val) * calBEA2026.gK.val <
+        (1 - calPessimistic.α.val) * calPessimistic.gK.val := by
+    show (1 - (6 : ℝ) / 10) * (3 / 1000) < (1 - 55 / 100) * (3 / 1000)
+    norm_num
+  unfold Scenario.logGDPDeviation
+  change ((Scenario.fromCalibration calBEA2026).gA t +
+      (1 - calBEA2026.α.val) * calBEA2026.gK.val) * t <
+    ((Scenario.fromCalibration calPessimistic).gA t +
+      (1 - calPessimistic.α.val) * calPessimistic.gK.val) * t
+  exact mul_lt_mul_of_pos_right (by linarith) ht
+
 end
 
 end Economy

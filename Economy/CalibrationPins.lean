@@ -719,6 +719,75 @@ theorem neg_psi_k_corner_is_not_bea_anchor :
   show ¬ ((77 : ℝ) / 100 = 85 / 100)
   norm_num
 
+/-! ### Part 7 — Calibration-layer TFP envelope and three-calibration dominance -/
+
+/-- **Pin, bridge envelope (B5/B6).** Consumes `fromCalibration_gA_at_zero`
+    and `fromCalibration_gA_bounds` at `calBEA2026` and `calPessimistic`,
+    pinning exact `t = 0` TFP rates (`7/480` and `1/48`) and global upper
+    bounds (`175/1000` and `250/1000`). -/
+theorem pin_calibration_gA_envelope :
+    (Scenario.fromCalibration calBEA2026).gA 0 = 7 / 480 ∧
+    (Scenario.fromCalibration calPessimistic).gA 0 = 1 / 48 ∧
+    (∀ t : ℝ, (Scenario.fromCalibration calBEA2026).gA t ≤ 175 / 1000) ∧
+    (∀ t : ℝ, (Scenario.fromCalibration calPessimistic).gA t ≤ 250 / 1000) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · have h := (fromCalibration_gA_at_zero calBEA2026).1
+    rw [h]
+    show ((1 : ℝ) / 12) * (175 / 1000) = 7 / 480
+    norm_num
+  · have h := (fromCalibration_gA_at_zero calPessimistic).1
+    rw [h]
+    show ((1 : ℝ) / 12) * (250 / 1000) = 1 / 48
+    norm_num
+  · intro t
+    exact (fromCalibration_gA_bounds calBEA2026 t).2
+  · intro t
+    exact (fromCalibration_gA_bounds calPessimistic t).2
+
+/-- **Pin, three-calibration dominance chain (B7/B8/B8-strict).** Evaluates
+    the complete chain `calBaseline ≤ calBEA2026 < calPessimistic` at the
+    24-month METR horizon, consuming `gdp_mono_in_β_slope_at_calibrations`,
+    `gdp_pessimistic_dominates_bea_at_calibrations`, and
+    `gdp_pessimistic_strictly_dominates_bea_at_calibrations`. -/
+theorem pin_calibration_dominance_chain_24mo :
+    (Scenario.fromCalibration calBaseline).logGDPDeviation 24 ≤
+      (Scenario.fromCalibration calBEA2026).logGDPDeviation 24 ∧
+    (Scenario.fromCalibration calBEA2026).logGDPDeviation 24 ≤
+      (Scenario.fromCalibration calPessimistic).logGDPDeviation 24 ∧
+    (Scenario.fromCalibration calBEA2026).logGDPDeviation 24 <
+      (Scenario.fromCalibration calPessimistic).logGDPDeviation 24 :=
+  ⟨gdp_mono_in_β_slope_at_calibrations (by norm_num),
+   gdp_pessimistic_dominates_bea_at_calibrations (by norm_num),
+   gdp_pessimistic_strictly_dominates_bea_at_calibrations (by norm_num)⟩
+
+/-- **Negative control, calibration TFP envelope.** At the 24-month METR
+    horizon, `calPessimistic` saturates exposure to `1` and attains its full
+    `250/1000` ceiling, which is strictly above the Goldman 7% (`7/100`)
+    anchor. This pins both the sharpness of B5's `c.costSavings.val` ceiling
+    and the fact noted in `Economy.EndToEndForecast` that the 7% anchor is
+    not a global bound on the bridged calibrations. -/
+theorem neg_pessimistic_exceeds_goldman_at_24mo :
+    (Scenario.fromCalibration calPessimistic).gA 24 = 250 / 1000 ∧
+    ¬ ((Scenario.fromCalibration calPessimistic).gA 24 ≤ 7 / 100) := by
+  have hT : calPessimistic.doublingTime = 4 := by
+    unfold ModelCalibration.doublingTime calPessimistic
+    exact doublingTime_metrFast
+  have hI : intelligenceLevel 24 calPessimistic.doublingTime = 64 := by
+    rw [hT]
+    exact horizon_bound_years_metr
+  have hgA : (Scenario.fromCalibration calPessimistic).gA 24 = 250 / 1000 := by
+    unfold Scenario.gA Scenario.fromCalibration
+    dsimp only
+    rw [hI]
+    unfold taskHorizon exposureFromHorizon
+    show min (1 : ℝ) (max 0 ((1 : ℝ) * 64 / 12)) * (250 / 1000) = 250 / 1000
+    rw [max_eq_right (by norm_num : (0 : ℝ) ≤ (1 : ℝ) * 64 / 12),
+        min_eq_left (by norm_num : (1 : ℝ) ≤ (1 : ℝ) * 64 / 12)]
+    norm_num
+  refine ⟨hgA, ?_⟩
+  rw [hgA]
+  norm_num
+
 end
 
 end Economy

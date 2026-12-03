@@ -902,6 +902,22 @@ def ci_violations(root, text=None):
         )
     if "persist-credentials: false" not in text:
         v.append("ci.yml: actions/checkout must not persist credentials")
+    # On self-hosted Lean runners sharing one workspace across jobs and runs,
+    # default `actions/checkout` (`clean: true`) runs `git clean -ffdx` and
+    # wipes `.lake/build` and `.lake/packages` on every job — forcing a cold
+    # rebuild of all 29 modules that hit the 600s build cap on twelve straight
+    # runs (44992534963..46215126672). Every checkout step must set
+    # `clean: false` so incremental `.olean` artifacts survive across jobs.
+    for block in step_blocks(text):
+        if "actions/checkout" not in block:
+            continue
+        if not re.search(r"^\s*clean:\s*false\b", block, re.M):
+            label = re.search(r"- name:\s*(.+)", block)
+            v.append(
+                "ci.yml: actions/checkout without `clean: false` runs "
+                "`git clean -ffdx` and wipes .lake/build on every job: %s"
+                % (label.group(1).strip()[:70] if label else block.splitlines()[0][:70])
+            )
     if "timeout-minutes" not in text:
         v.append("ci.yml: no timeout-minutes, so a wedged build pins the runner")
     if "--verify-kernel" in text and "--slot-wait" not in text \

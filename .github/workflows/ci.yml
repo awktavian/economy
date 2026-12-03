@@ -27,6 +27,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # Preserve .lake/build and .lake/packages across jobs: native-trust
+          # and soundness share Tims-Mac-Studio-economy's workspace directory,
+          # and default clean: true runs `git clean -ffdx` which wipes every
+          # compiled Economy .olean before soundness starts.
+          clean: false
       - name: Native-trust census ratchet (undisclosed native_decide sites may not rise)
         # Counts LIVE tactic sites of the tokens that mint a `_native.*` witness
         # axiom (native_decide, decide +native, bv_decide, Lean.ofReduceBool), with
@@ -118,12 +123,21 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          # Preserve .lake/build and .lake/packages across runs on the
+          # self-hosted runner so Lake builds incrementally instead of
+          # recompiling all 29 modules from scratch against the 600s cap
+          # (which timed out runs 44992534963..46215126672 at [3277/3285]).
+          clean: false
 
       - name: Bind the estate warm Mathlib cache
         timeout-minutes: 5
         shell: bash
         run: |
           set -euo pipefail
+          # Remove stray untracked non-ignored files without touching .lake/
+          # (since .lake/ is gitignored, `git clean -fd` preserves .lake/build
+          # and .lake/packages symlinks while keeping the source tree clean).
+          git clean -fd -e .lake/
           if ! command -v lake >/dev/null 2>&1; then
             echo "::error::lake not on PATH; the pinned toolchain is missing on this runner"
             exit 1

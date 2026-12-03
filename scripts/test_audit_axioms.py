@@ -244,6 +244,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          clean: false
       - name: Build and gate
         timeout-minutes: 30
         shell: bash
@@ -574,8 +575,24 @@ class CiInvariants(Fixture):
     def test_single_line_step_needs_no_pipefail(self):
         text = "name: CI\njobs:\n  a:\n    runs-on: [self-hosted, lean]\n    timeout-minutes: 5\n" \
                "    steps:\n      - run: python3 scripts/audit_axioms.py --check --verify-kernel --no-slot\n" \
-               "      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n"
+               "      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n          clean: false\n"
         self.assertEqual(self.ci(text), [])
+
+    def test_checkout_without_clean_false_is_refused(self):
+        text = good_ci().replace("          clean: false\n", "")
+        self.assertTrue(any("clean: false" in v for v in self.ci(text)), self.ci(text))
+
+    def test_second_job_checkout_without_clean_false_is_refused(self):
+        text = good_ci() + (
+            "  native-trust:\n"
+            "    runs-on: [self-hosted, lean]\n"
+            "    timeout-minutes: 10\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+        )
+        self.assertTrue(any("clean: false" in v for v in self.ci(text)), self.ci(text))
 
     def test_slot_stance_is_required(self):
         # Without a stance a busy host turns the kernel gate red for queueing
