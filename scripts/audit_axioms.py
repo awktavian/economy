@@ -2136,18 +2136,50 @@ def parse_probe_output(output):
     found = {}
     unknown = []
     errors = []
-    for line in output.splitlines():
-        s = line.strip()
+    lines = output.splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        s = raw.strip()
+        i += 1
         if AXIOMS_SUFFIX in s:
             name, rest = s.split(AXIOMS_SUFFIX, 1)
+            buf = rest.strip()
+            # Lean 4's pretty-printer wraps long `#print axioms` lines across
+            # indented continuation lines (e.g. `[propext,\n Classical.choice,\n Quot.sound]`,
+            # or a line break before `[`). Join indented continuation lines up
+            # to the closing `]`, while stopping before blank lines, errors, or
+            # the next declaration's output so genuine truncation still fails closed.
+            if (not buf or (buf.startswith("[") and "]" not in buf)):
+                while i < len(lines) and "]" not in buf:
+                    nxt_raw = lines[i]
+                    nxt = nxt_raw.strip()
+                    if not nxt or not nxt_raw[:1].isspace():
+                        break
+                    if (AXIOMS_SUFFIX in nxt or nxt.endswith(NOAX_SUFFIX)
+                            or "error" in nxt.lower()
+                            or re.search(r"unknown (?:identifier|constant) '(.+)'", nxt)):
+                        break
+                    if not buf and not nxt.startswith("["):
+                        break
+                    buf = (buf + " " + nxt).strip() if buf else nxt
+                    i += 1
             # A truncated or malformed axiom list must never read as "no
-            # axioms": only a complete `[...]` bracket pair is an answer.
-            m = re.fullmatch(r"\[([^\[\]]*)\]", rest.strip())
+            # axioms": only a complete `[...]` bracket pair with well-formed
+            # comma-separated axiom identifiers is an answer.
+            m = re.fullmatch(r"\[([^\[\]]*)\]", buf)
             if m is None:
                 errors.append(s)
                 continue
             inner = m.group(1).strip()
-            found[_norm_name(name)] = [a.strip() for a in inner.split(",") if a.strip()]
+            if not inner:
+                found[_norm_name(name)] = []
+                continue
+            parts = [a.strip() for a in inner.split(",")]
+            if any((not a) or any(ch.isspace() for ch in a) for a in parts):
+                errors.append(s)
+                continue
+            found[_norm_name(name)] = parts
         elif s.endswith(NOAX_SUFFIX):
             found[_norm_name(s[: -len(NOAX_SUFFIX)])] = []
             continue

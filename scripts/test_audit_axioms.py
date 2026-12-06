@@ -1030,6 +1030,50 @@ class ProbeParsing(unittest.TestCase):
         self.assertEqual(found, {"T": []})
         self.assertEqual((unknown, errors), ([], []))
 
+    def test_multiline_wrapped_axiom_list_is_parsed(self):
+        # Lean 4's pretty-printer wraps `#print axioms` across indented lines
+        # when the declaration name pushes the bracket list past `pp.width`.
+        out = (
+            "'Economy.fromCalibration_calBaseline_matches_metrBaselineScenario' "
+            "depends on axioms: [propext,\n"
+            " Classical.choice,\n"
+            " Quot.sound]\n"
+            "'Economy.wrapped_before_bracket' depends on axioms:\n"
+            "  [propext,\n"
+            "   Quot.sound]\n"
+            "'Economy.short' depends on axioms: [propext]\n"
+        )
+        found, unknown, errors = A.parse_probe_output(out)
+        self.assertEqual(found, {
+            "Economy.fromCalibration_calBaseline_matches_metrBaselineScenario": [
+                "propext", "Classical.choice", "Quot.sound"
+            ],
+            "Economy.wrapped_before_bracket": ["propext", "Quot.sound"],
+            "Economy.short": ["propext"],
+        })
+        self.assertEqual((unknown, errors), ([], []))
+
+    def test_truncated_multiline_list_before_next_decl_still_fails_closed(self):
+        out = (
+            "'Economy.trunc' depends on axioms: [propext,\n"
+            " Classical.choice,\n"
+            "'Economy.ok' depends on axioms: [propext]\n"
+        )
+        found, unknown, errors = A.parse_probe_output(out)
+        self.assertEqual(found, {"Economy.ok": ["propext"]})
+        self.assertEqual(unknown, [])
+        self.assertEqual(len(errors), 1)
+
+    def test_trailing_comma_or_uncomma_separated_list_is_rejected(self):
+        for out in (
+            "T depends on axioms: [propext,]\n",
+            "T depends on axioms: [propext\n Classical.choice]\n",
+        ):
+            found, unknown, errors = A.parse_probe_output(out)
+            self.assertEqual(found, {}, out)
+            self.assertEqual(unknown, [], out)
+            self.assertEqual(len(errors), 1, out)
+
     def test_unicode_and_qualified_names(self):
         out = "Economy.Sub.lemma₁ depends on axioms: [propext]\n"
         found, _u, _e = A.parse_probe_output(out)
