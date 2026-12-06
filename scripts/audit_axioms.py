@@ -472,11 +472,51 @@ def _read_token(text, i):
     return text[i:j], j
 
 
+def _read_decl_name(head, i):
+    """Read a declaration name starting at `i`, handling Lean spelling variants.
+
+    Names may be guillemet-escaped (``theorem «my theorem»``), may carry a
+    ``_root_.`` prefix, and may be universe-instantiated (``foo.{u}``); the
+    token reader stops at the ``{`` of a universe suffix, leaving a trailing
+    ``.`` that is not part of the name. Returns ``(raw_name, next_idx)``.
+    """
+    prefix = ""
+    if head.startswith("_root_.", i):
+        prefix = "_root_."
+        i += len("_root_.")
+    if i < len(head) and head[i] == "«":
+        j = head.find("»", i + 1)
+        if j != -1:
+            return prefix + head[i:j + 1], j + 1
+    raw, j = _read_token(head, i)
+    if raw.endswith(".") and j < len(head) and head[j] == "{":
+        raw = raw[:-1]
+    return prefix + raw, j
+
+
+def _leaf_name(full):
+    """The last dot-separated component of a full name, dot-aware of «...»."""
+    if full.startswith("«") and full.endswith("»"):
+        return full
+    in_quotes = False
+    leaf_start = 0
+    for idx, ch in enumerate(full):
+        if ch == "«":
+            in_quotes = True
+        elif ch == "»":
+            in_quotes = False
+        elif ch == "." and not in_quotes:
+            leaf_start = idx + 1
+    return full[leaf_start:]
+
+
 def token_hits(line, word):
     """Columns where `word` occurs in `line` as a standalone Lean token.
 
     Accepts `_root_.<word>` as a root-qualified reference so `_root_.sorryAx`,
     `_root_.sorry`, and `_root_.native_decide` cannot bypass token boundaries.
+    A universe instantiation suffix (``sorryAx.{0}``) is still the same token,
+    so ``.{`` after the word counts as a boundary too.
     """
     hits = []
     for m in re.finditer(re.escape(word), line):
@@ -491,7 +531,8 @@ def token_hits(line, word):
         elif before.isalnum() or before in "_'.":
             continue
         if after.isalnum() or after in "_'.":
-            continue
+            if not (after == "." and line[e:e + 2] == ".{"):
+                continue
         hits.append(s)
     return hits
 
@@ -528,6 +569,7 @@ _KIND_RE = re.compile(r"^(%s)\b\s*" % "|".join(DECL_KINDS))
 _NS_RE = re.compile(r"^namespace\s+(\S+)\s*$")
 _SECTION_RE = re.compile(r"^section(?:\s+(\S+))?\s*$")
 _END_RE = re.compile(r"^end(?:\s+(\S+))?\s*$")
+_MUTUAL_RE = re.compile(r"^mutual\s*$")
 _ASSIGN_BODY_RE = re.compile(r":=\s*(\S+)")
 _ATTR_EXTERN_RE = re.compile(r"\b(?:extern|implemented_by)\b")
 _DECIDE_NATIVE_RE = re.compile(
@@ -593,6 +635,12 @@ def _pop_scope(scopes, target):
         return
     if not target:
         scopes.pop()
+        return
+    if target == "mutual":
+        for k in range(len(scopes) - 1, -1, -1):
+            if scopes[k][0] == "mutual":
+                del scopes[k:]
+                return
         return
     parts = [p for p in target.split(".") if p]
     if not parts:
@@ -697,18 +745,23 @@ def scan_source(rel, raw):
             sig_delim_depth = 0
             _pop_scope(scopes, m.group(1))
             continue
+        if _MUTUAL_RE.match(head):
+            in_proof_sig = False
+            sig_delim_depth = 0
+            scopes.append(("mutual", ""))
+            continue
         m = _KIND_RE.match(head)
         if m:
             in_proof_sig = False
             sig_delim_depth = 0
             kind = m.group(1)
-            raw_name, _ = _read_token(head, m.end())
+            raw_name, _ = _read_decl_name(head, m.end())
             if raw_name.startswith(":") or not raw_name or kind in ("instance", "example"):
                 name = ""
                 full = ""
             elif raw_name.startswith("_root_."):
                 full = raw_name[len("_root_."):]
-                name = full.split(".")[-1] if full else ""
+                name = _leaf_name(full) if full else ""
             else:
                 name = raw_name
                 ns_parts = [nm for sk, nm in scopes if sk == "namespace" and nm]
@@ -1304,6 +1357,39 @@ def _step_label(block):
     return label.group(1).strip()[:70] if label else block.splitlines()[0].strip()[:70]
 
 
+def _logical_lines(text):
+    """Physical lines joined across shell backslash continuations.
+
+    A gate command wrapped with a trailing ``\\`` (the shape ``ci.yml`` uses
+    for its own kernel invocation) is one shell command, so a ``|| true`` or
+    ``rm -rf`` hiding on the continuation line must be judged together with
+    the line that carries the gate marker. Returns ``(start_line, joined)``
+    pairs where the join collapses each continuation onto one space-separated
+    line, which preserves multi-word markers such as ``lake build``.
+    """
+    out = []
+    parts = []
+    start = 1
+
+    def flush():
+        if parts:
+            out.append((start, " ".join(p.strip() for p in parts)))
+
+    for num, line in enumerate(text.splitlines(), start=1):
+        if not parts:
+            start = num
+        stripped = line.rstrip()
+        trailing = len(stripped) - len(stripped.rstrip("\\"))
+        if trailing % 2 == 1:
+            parts.append(stripped[:-1])
+        else:
+            parts.append(line)
+            flush()
+            parts = []
+    flush()
+    return out
+
+
 def ci_violations(root, text=None):
     path = ci_path_of(root)
     if text is None:
@@ -1319,12 +1405,12 @@ def ci_violations(root, text=None):
     for token, why in CI_CHECK_TOKENS:
         if token not in all_runs:
             v.append("ci.yml: %s (missing token %r)" % (why, token))
-    for line in text.splitlines():
+    for _num, line in _logical_lines(text):
         if _RM_RF_RE.search(line) and ("cache" in line or ".lake/packages" in line):
             v.append("ci.yml: destructive cache command writes through symlinks: %s" % line.strip())
     # `|| true` / `|| :` is only a swallowed verdict when the command it guards is one
     # that decides soundness; `git fetch ... || true` is a retry.
-    for num, line in enumerate(text.splitlines(), start=1):
+    for num, line in _logical_lines(text):
         m_or = _OR_SWALLOW_RE.search(line)
         if m_or and is_gate_step(line):
             v.append("ci.yml:%d: `|| %s` swallows a gate failure: %s"
@@ -1411,8 +1497,7 @@ def ci_violations(root, text=None):
         block_runs = "\n".join(_extract_run_bodies(block))
         if "audit_axioms.py" not in block_runs or "--verify-kernel" not in block_runs:
             continue
-        if "-eq 75" not in block_runs and "-eq ${rc}" not in block_runs \
-                and "eq 75" not in block_runs:
+        if not re.search(r"(?:-eq|==)\s*['\"]?75\b|\b75\s*(?:-eq|==)", block_runs):
             v.append("ci.yml: the kernel gate does not name exit 75. A kernel pass "
                      "that could not ask every declaration on a busy host is "
                      "incomplete, and a reader must be able to tell that apart "
@@ -1519,8 +1604,13 @@ def _extract_run_bodies(text):
         val = m.group(2).strip()
         key_col = line.index("run:", len(m.group(1)))
         if re.match(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$", val):
+            # An explicit indentation indicator (`|2`) fixes the content
+            # indent at key_col + digit; letting the first line set it instead
+            # would end the block early at any less-indented content line.
+            indicator = re.search(r"[1-9]", val)
+            content_indent = (key_col + int(indicator.group(0))
+                              if indicator else None)
             i += 1
-            content_indent = None
             chunk = []
             while i < n:
                 sub = lines[i]
@@ -1546,6 +1636,32 @@ def _extract_run_bodies(text):
             if val[0] in ("'", '"') and len(val) >= 2 and val[-1] == val[0]:
                 val = val[1:-1]
             bodies.append(val)
+        else:
+            # A plain scalar may live on the line(s) after a bare `run:` key;
+            # those lines are still this step's command, not a new key, as
+            # long as they are indented deeper than the key itself.
+            j = i + 1
+            while j < n and not lines[j].strip():
+                j += 1
+            if j < n and _line_indent(lines[j]) > key_col:
+                content_indent = _line_indent(lines[j])
+                chunk = []
+                while j < n:
+                    sub = lines[j]
+                    if not sub.strip():
+                        chunk.append("")
+                        j += 1
+                        continue
+                    if _line_indent(sub) <= key_col:
+                        break
+                    chunk.append(sub[min(content_indent, _line_indent(sub)):])
+                    j += 1
+                while chunk and not chunk[-1]:
+                    chunk.pop()
+                if chunk:
+                    bodies.append("\n".join(chunk) + "\n")
+                i = j
+                continue
         i += 1
     return bodies
 
@@ -2024,13 +2140,22 @@ def parse_probe_output(output):
         s = line.strip()
         if AXIOMS_SUFFIX in s:
             name, rest = s.split(AXIOMS_SUFFIX, 1)
-            inner = rest.strip().strip("[]").strip()
+            # A truncated or malformed axiom list must never read as "no
+            # axioms": only a complete `[...]` bracket pair is an answer.
+            m = re.fullmatch(r"\[([^\[\]]*)\]", rest.strip())
+            if m is None:
+                errors.append(s)
+                continue
+            inner = m.group(1).strip()
             found[_norm_name(name)] = [a.strip() for a in inner.split(",") if a.strip()]
         elif s.endswith(NOAX_SUFFIX):
             found[_norm_name(s[: -len(NOAX_SUFFIX)])] = []
             continue
         else:
-            m = re.search(r"unknown identifier '([^\s]+)'", s)
+            # `.+` (not `[^']+`): a primed name carries its own trailing
+            # apostrophe (`'Economy.missing''`), and the closing quote is the
+            # last one on the line; backtracking keeps trailing prose out.
+            m = re.search(r"unknown (?:identifier|constant) '(.+)'", s)
             if m:
                 unknown.append(m.group(1))
             elif "error" in s.lower():

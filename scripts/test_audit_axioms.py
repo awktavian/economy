@@ -96,6 +96,18 @@ class TokenBoundary(unittest.TestCase):
         self.assertEqual(len(A.token_hits("by decide", "decide")), 1)
         self.assertEqual(A.token_hits("Term sorryAx Nat", "sorry"), [])
 
+    def test_universe_instantiated_sorryax_is_a_hit(self):
+        # `sorryAx.{0}` is the same constant with a universe argument; the
+        # trailing `.{` must not launder it past the token boundary.
+        self.assertEqual(len(A.token_hits("x := sorryAx.{0}", "sorryAx")), 1)
+        self.assertEqual(len(A.token_hits("x := _root_.sorryAx.{u_1}", "sorryAx")), 1)
+        s = A.scan_source("Economy/Foo.lean", "theorem bad : Nat := sorryAx.{0}\n")[0]
+        self.assertEqual(s.sorryax, [1])
+
+    def test_sorryax_projection_is_not_a_hit(self):
+        # A dotted projection off another identifier is a different name.
+        self.assertEqual(A.token_hits("x := sorryAx.foo", "sorryAx"), [])
+
 
 # --------------------------------------------------------------------------
 # Declaration scanning
@@ -149,6 +161,55 @@ class ScanSource(unittest.TestCase):
     def test_sorry_only_in_docstring_is_not_found(self):
         s = self.scan("/-- formerly a sorry, now proved -/\ntheorem a : T := trivial\n")
         self.assertEqual(s.sorry, [])
+
+    def test_universe_suffixed_declaration_names(self):
+        # `foo.{u}` must be read as `foo`, not `foo.` — a trailing dot would
+        # make the census disagree with the kernel's name for the decl.
+        decls = self.scan("theorem foo.{u} : True := trivial\n").decls
+        self.assertEqual([(d.name, d.full) for d in decls], [("foo", "foo")])
+
+    def test_universe_suffixed_axiom_name(self):
+        s = self.scan("axiom bad.{u} : True\n")
+        self.assertEqual(s.axioms, [("bad", 1)])
+        self.assertEqual(s.decls[0].full, "bad")
+
+    def test_root_qualified_universe_suffixed_name(self):
+        decls = self.scan("theorem _root_.foo.{u} : True := trivial\n").decls
+        self.assertEqual([(d.name, d.full) for d in decls], [("foo", "foo")])
+
+    def test_guillemet_declaration_names(self):
+        # «...» names may contain spaces and colons; truncating at the first
+        # space/colon invents a wrong name for the census.
+        decls = self.scan("theorem «my theorem» : True := trivial\n").decls
+        self.assertEqual([(d.name, d.full) for d in decls],
+                         [("«my theorem»", "«my theorem»")])
+        s = self.scan("axiom «a:b» : True\n")
+        self.assertEqual(s.axioms, [("«a:b»", 1)])
+
+    def test_mutual_block_does_not_pop_the_enclosing_namespace(self):
+        src = (
+            "namespace N\n"
+            "mutual\n"
+            "  def a : Nat := 1\n"
+            "  def b : Nat := 2\n"
+            "end\n"
+            "def c : Nat := 3\n"
+            "end N\n"
+        )
+        decls = self.scan(src).decls
+        self.assertEqual([d.full for d in decls], ["N.a", "N.b", "N.c"])
+
+    def test_end_mutual_closes_a_mutual_block(self):
+        src = (
+            "namespace N\n"
+            "mutual\n"
+            "  def a : Nat := 1\n"
+            "end mutual\n"
+            "def c : Nat := 3\n"
+            "end N\n"
+        )
+        decls = self.scan(src).decls
+        self.assertEqual([d.full for d in decls], ["N.a", "N.c"])
 
     def test_native_decide_and_bare_decide_are_separated(self):
         s = self.scan("theorem a : T := by native_decide\ntheorem b : T := by decide\n")
@@ -534,6 +595,52 @@ class CiInvariants(Fixture):
         text = good_ci().replace("--verify-kernel", "--verify-kernel || true")
         self.assertTrue(any("|| true" in v for v in self.ci(text)), self.ci(text))
 
+    def test_or_true_after_backslash_continuation_is_caught(self):
+        # The gate marker and the `|| true` may sit on different physical
+        # lines joined by a shell continuation — one command, one verdict.
+        text = good_ci().replace(
+            "          python3 scripts/audit_axioms.py --check --verify-kernel --slot-wait 900 || rc=$?\n",
+            "          python3 scripts/audit_axioms.py --check --verify-kernel \\\n"
+            "            --slot-wait 900 || true\n")
+        self.assertTrue(any("swallows a gate failure" in v for v in self.ci(text)),
+                        self.ci(text))
+
+    def test_gate_command_split_across_continuation_needs_no_pipefail_change(self):
+        # A continuation-wrapped but honest gate step stays clean.
+        text = good_ci().replace(
+            "          python3 scripts/audit_axioms.py --check --verify-kernel --slot-wait 900 || rc=$?\n",
+            "          python3 scripts/audit_axioms.py --check --verify-kernel \\\n"
+            "            --slot-wait 900 || rc=$?\n")
+        self.assertEqual(self.ci(text), [], self.ci(text))
+
+    def test_exit_75_must_be_named_literally(self):
+        # `-eq ${rc}` compares the exit code with itself; it never names 75.
+        text = good_ci().replace(
+            'if [ "$rc" -eq 75 ]; then echo "kernel incomplete"; fi',
+            'if [ "$rc" -eq ${rc} ]; then echo "kernel incomplete"; fi')
+        self.assertTrue(any("does not name exit 75" in v for v in self.ci(text)),
+                        self.ci(text))
+
+    def test_plain_scalar_run_body_is_a_step_command(self):
+        # `run:` with the command on the following indented line is still
+        # that step's command; a gate hidden there must be seen.
+        text = good_ci() + (
+            "      - name: Plain gate\n"
+            "        timeout-minutes: 5\n"
+            "        shell: bash\n"
+            "        run:\n"
+            "          python3 scripts/audit_axioms.py --check || true\n"
+        )
+        self.assertTrue(any("swallows a gate failure" in v for v in self.ci(text)),
+                        self.ci(text))
+
+    def test_explicit_indent_indicator_keeps_less_indented_lines(self):
+        # With `|2`, a content line indented at key_col+2 is content even
+        # when the first line is indented deeper.
+        bodies = A._extract_run_bodies(
+            "- run: |2\n     echo first\n    echo second\n  timeout-minutes: 5\n")
+        self.assertEqual(bodies, [" echo first\necho second\n"])
+
     def test_continue_on_error_is_refused(self):
         text = good_ci().replace("      - name: Build and gate",
                                  "      - name: Build and gate\n        continue-on-error: true")
@@ -893,6 +1000,35 @@ class ProbeParsing(unittest.TestCase):
         self.assertEqual(unknown, ["Economy.gone"])
         self.assertEqual(list(found), ["Economy.still"])
         self.assertEqual(errors, [])
+
+    def test_unknown_constant_line(self):
+        found, unknown, errors = A.parse_probe_output(
+            "Probe.lean:1:0: error: unknown constant 'Economy.gone'\n")
+        self.assertEqual(unknown, ["Economy.gone"])
+        self.assertEqual((found, errors), ({}, []))
+
+    def test_unknown_guillemet_name_is_not_truncated(self):
+        _f, unknown, _e = A.parse_probe_output(
+            "error: unknown identifier '«my theorem»'\n")
+        self.assertEqual(unknown, ["«my theorem»"])
+
+    def test_truncated_axiom_list_is_an_error_not_clean(self):
+        # A line cut off mid-list must never be recorded as "no axioms":
+        # that would certify a declaration the kernel never finished answering
+        # for. It is an error, and the name stays unanswered.
+        for out in ("T depends on axioms:\n",
+                    "T depends on axioms: [\n",
+                    "T depends on axioms: [propext,\n",
+                    "T depends on axioms: [propext]]\n"):
+            found, unknown, errors = A.parse_probe_output(out)
+            self.assertEqual(found, {}, out)
+            self.assertEqual(unknown, [], out)
+            self.assertEqual(len(errors), 1, out)
+
+    def test_empty_axiom_list_is_a_clean_answer(self):
+        found, unknown, errors = A.parse_probe_output("T depends on axioms: []\n")
+        self.assertEqual(found, {"T": []})
+        self.assertEqual((unknown, errors), ([], []))
 
     def test_unicode_and_qualified_names(self):
         out = "Economy.Sub.lemma₁ depends on axioms: [propext]\n"

@@ -35,8 +35,9 @@ So this script does the linking and nothing else, under three rules:
     into a cancellation.
 
 Exit codes: 0 the corpus can be built (every package resolved, after --apply),
-1 a package is missing or drifted (caller must not build), 2 this instrument
-could not run at all (no manifest, unreadable cache).
+1 refused or not ready (no manifest, no usable generation, a package is
+missing, drifted or cold; caller must not build), 2 the --json report could
+not be written.
 
 Usage:
     python3 scripts/warm_cache.py --plan            # read-only report
@@ -86,7 +87,7 @@ def repo_root(default=None):
         here = default
     else:
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.abspath(here)
+    return os.path.abspath(os.path.expanduser(here))
 
 
 def _valid_segment(seg):

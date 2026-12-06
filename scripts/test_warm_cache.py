@@ -436,6 +436,20 @@ class HardeningSafety(Fixture):
         with self.assertRaises(ValueError):
             W._atomic_write_json("bad\x00out.json", {"ok": True})
 
+    def test_repo_root_expands_a_leading_tilde(self):
+        # A quoted `--root "~/checkout"` reaches the instrument unexpanded;
+        # it must name the same directory as the shell would.
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.tmp
+        try:
+            self.assertEqual(W.repo_root("~/checkout"),
+                             os.path.abspath(self.root))
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+
     def test_blocking_uses_fail_closed_allowlist(self):
         # Unknown state must always block (fail-closed)
         unknown_rows = [("mathlib", "mystery_state", "unexpected", None)]
