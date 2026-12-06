@@ -177,4 +177,75 @@ theorem welfare_jensen_log {α y1 y2 : ℝ}
   log_weighted_le_log_weighted_add hα0 hα1 hy1 hy2
 
 
+
+/-- THEOREM (CES welfare gap = Jensen gap, Cobb-Douglas baseline): the log
+    welfare change from moving consumption from the Cobb-Douglas aggregate
+    `y1^α · y2^(1-α)` to the CES aggregate at the same inputs is exactly
+    the Jensen gap `log CES - (α·log y1 + (1-α)·log y2)`. This is the
+    welfareDelta form of `log_cobb_le_log_ces`: the Cobb-Douglas output is
+    the consumption level whose log is the weighted log mean. -/
+theorem ces_welfare_gap_eq {ρ α y1 y2 : ℝ}
+    (_hρ : 0 < ρ) (_hα0 : 0 ≤ α) (_hα1 : α ≤ 1) (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    welfareDelta (y1 ^ α * y2 ^ (1 - α)) (cesAggregate ρ α y1 y2)
+      = Real.log (cesAggregate ρ α y1 y2)
+        - (α * Real.log y1 + (1 - α) * Real.log y2) := by
+  unfold welfareDelta
+  have h1 : (0 : ℝ) < y1 ^ α := Real.rpow_pos_of_pos hy1 _
+  have h2 : (0 : ℝ) < y2 ^ (1 - α) := Real.rpow_pos_of_pos hy2 _
+  have hlogcd : Real.log (y1 ^ α * y2 ^ (1 - α))
+      = α * Real.log y1 + (1 - α) * Real.log y2 := by
+    rw [Real.log_mul h1.ne' h2.ne', Real.log_rpow hy1 α, Real.log_rpow hy2 (1 - α)]
+  rw [hlogcd]
+
+/-- THEOREM (CES welfare gain over Cobb-Douglas is nonnegative): at fixed
+    inputs with `ρ > 0`, moving aggregation from Cobb-Douglas to CES cannot
+    lower log welfare. This is `jensen_gap_ces_welfare` in welfareDelta
+    form, chained through `ces_welfare_gap_eq` with no side condition
+    beyond the inputs being positive. -/
+theorem ces_welfareDelta_cd_nonneg {ρ α y1 y2 : ℝ}
+    (hρ : 0 < ρ) (hα0 : 0 ≤ α) (hα1 : α ≤ 1) (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    0 ≤ welfareDelta (y1 ^ α * y2 ^ (1 - α)) (cesAggregate ρ α y1 y2) := by
+  rw [ces_welfare_gap_eq hρ hα0 hα1 hy1 hy2]
+  exact jensen_gap_ces_welfare hρ hα0 hα1 hy1 hy2
+
+/-- THEOREM (CES welfare gain is bounded by the arithmetic-mean gain): the
+    welfareDelta from the Cobb-Douglas baseline to CES is at most the
+    welfareDelta from the same baseline to the weighted arithmetic mean,
+    for `0 < ρ ≤ 1`. The Jensen gap is pinned above by the arithmetic
+    mean gap, so no CES aggregation can outrun perfect linear pooling at
+    fixed inputs. -/
+theorem ces_welfareDelta_cd_le_arith {ρ α y1 y2 : ℝ}
+    (hρ : 0 < ρ) (hρ1 : ρ ≤ 1) (hα0 : 0 ≤ α) (hα1 : α ≤ 1)
+    (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    welfareDelta (y1 ^ α * y2 ^ (1 - α)) (cesAggregate ρ α y1 y2)
+      ≤ welfareDelta (y1 ^ α * y2 ^ (1 - α)) (α * y1 + (1 - α) * y2) := by
+  have hup := log_ces_le_log_arith_mean hρ hρ1 hα0 hα1 hy1 hy2
+  unfold welfareDelta
+  have h1 : (0 : ℝ) < y1 ^ α := Real.rpow_pos_of_pos hy1 _
+  have h2 : (0 : ℝ) < y2 ^ (1 - α) := Real.rpow_pos_of_pos hy2 _
+  have hlogcd : Real.log (y1 ^ α * y2 ^ (1 - α))
+      = α * Real.log y1 + (1 - α) * Real.log y2 := by
+    rw [Real.log_mul h1.ne' h2.ne', Real.log_rpow hy1 α, Real.log_rpow hy2 (1 - α)]
+  rw [hlogcd]
+  linarith
+
+/-- THEOREM (CES scaling welfare, positivity discharged): the unconditional
+    form of `ces_scaling_welfare_eq_log`. With interior weights and
+    strictly positive inputs, CES positivity is proved rather than assumed
+    as `hY`, so homogeneous scaling by `sc > 0` at an unchanged labor
+    share raises log welfare by exactly `log sc` with no extra hypothesis. -/
+theorem ces_scaling_welfare_eq_log_of_pos {ρ α y1 y2 lam sc : ℝ}
+    (hρ : ρ ≠ 0) (hα0 : 0 < α) (hα1 : α < 1)
+    (hy1 : 0 < y1) (hy2 : 0 < y2) (hlam : 0 < lam) (hsc : 0 < sc) :
+    welfareDelta (lam * cesAggregate ρ α y1 y2)
+      (lam * cesAggregate ρ α (sc * y1) (sc * y2)) = Real.log sc := by
+  have hY : 0 < cesAggregate ρ α y1 y2 := by
+    unfold cesAggregate
+    apply Real.rpow_pos_of_pos _ _
+    have h1 : 0 < y1 ^ ρ := Real.rpow_pos_of_pos hy1 _
+    have h2 : 0 < y2 ^ ρ := Real.rpow_pos_of_pos hy2 _
+    have h1α : 0 < 1 - α := by linarith
+    positivity
+  exact ces_scaling_welfare_eq_log hρ hy1.le hy2.le hα0.le hα1.le hlam hsc hY
+
 end Economy

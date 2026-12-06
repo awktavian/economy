@@ -438,18 +438,14 @@ theorem ces_le_arith_mean {ρ α y1 y2 : ℝ}
   rw [houter] at hle
   exact hle
 
-/-- THEOREM (Jensen-on-CES sandwich): for `0 < ρ ≤ 1`, Cobb-Douglas ≤ CES ≤
-    arithmetic mean with the same weights. This is the discharged form of
-    the former Jensen-on-CES conjecture: the Jensen gap
-    `log CES - (α·log y1 + (1-α)·log y2) ≥ 0` and
-    `arithmetic mean - CES ≥ 0` are both proved, so the gap is pinned
-    between the geometric and arithmetic means. -/
-theorem ces_jensen_sandwich {ρ α y1 y2 : ℝ}
+/-- THEOREM (Jensen-on-CES, log upper bound): for `0 < ρ ≤ 1` the log of
+    the CES aggregate is at most the log of the weighted arithmetic mean.
+    This is the standalone log form of `ces_le_arith_mean`, extracted so
+    welfare bridges can chain it without re-proving CES positivity. -/
+theorem log_ces_le_log_arith_mean {ρ α y1 y2 : ℝ}
     (hρ : 0 < ρ) (hρ1 : ρ ≤ 1) (hα0 : 0 ≤ α) (hα1 : α ≤ 1)
     (hy1 : 0 < y1) (hy2 : 0 < y2) :
-    α * Real.log y1 + (1 - α) * Real.log y2 ≤ Real.log (cesAggregate ρ α y1 y2)
-      ∧ Real.log (cesAggregate ρ α y1 y2) ≤ Real.log (α * y1 + (1 - α) * y2) := by
-  refine ⟨log_cobb_le_log_ces hρ hα0 hα1 hy1 hy2, ?_⟩
+    Real.log (cesAggregate ρ α y1 y2) ≤ Real.log (α * y1 + (1 - α) * y2) := by
   have hcespos : 0 < cesAggregate ρ α y1 y2 := by
     unfold cesAggregate
     apply Real.rpow_pos_of_pos _ _
@@ -461,6 +457,36 @@ theorem ces_jensen_sandwich {ρ α y1 y2 : ℝ}
       · rw [← hα0']; simp; exact Real.rpow_pos_of_pos hy2 _
       · positivity
   exact Real.log_le_log hcespos (ces_le_arith_mean hρ hρ1 hα0 hα1 hy1.le hy2.le)
+
+/-- THEOREM (Jensen-on-CES gap bounds): the log Jensen gap
+    `log CES - (α·log y1 + (1-α)·log y2)` is nonnegative and at most the
+    arithmetic-mean log gap
+    `log(arith) - (α·log y1 + (1-α)·log y2)`. The left bound is
+    Cobb-Douglas ≤ CES; the right bound is CES ≤ arithmetic mean; together
+    they pin the gap between the geometric and arithmetic means. -/
+theorem ces_jensen_gap_bounds {ρ α y1 y2 : ℝ}
+    (hρ : 0 < ρ) (hρ1 : ρ ≤ 1) (hα0 : 0 ≤ α) (hα1 : α ≤ 1)
+    (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    0 ≤ Real.log (cesAggregate ρ α y1 y2) - (α * Real.log y1 + (1 - α) * Real.log y2)
+      ∧ Real.log (cesAggregate ρ α y1 y2) - (α * Real.log y1 + (1 - α) * Real.log y2)
+        ≤ Real.log (α * y1 + (1 - α) * y2) - (α * Real.log y1 + (1 - α) * Real.log y2) := by
+  have hlow := log_cobb_le_log_ces hρ hα0 hα1 hy1 hy2
+  have hup := log_ces_le_log_arith_mean hρ hρ1 hα0 hα1 hy1 hy2
+  constructor <;> linarith
+
+/-- THEOREM (Jensen-on-CES sandwich): for `0 < ρ ≤ 1`, Cobb-Douglas ≤ CES ≤
+    arithmetic mean with the same weights. This is the discharged form of
+    the former Jensen-on-CES conjecture: the Jensen gap
+    `log CES - (α·log y1 + (1-α)·log y2) ≥ 0` and
+    `arithmetic mean - CES ≥ 0` are both proved, so the gap is pinned
+    between the geometric and arithmetic means. -/
+theorem ces_jensen_sandwich {ρ α y1 y2 : ℝ}
+    (hρ : 0 < ρ) (hρ1 : ρ ≤ 1) (hα0 : 0 ≤ α) (hα1 : α ≤ 1)
+    (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    α * Real.log y1 + (1 - α) * Real.log y2 ≤ Real.log (cesAggregate ρ α y1 y2)
+      ∧ Real.log (cesAggregate ρ α y1 y2) ≤ Real.log (α * y1 + (1 - α) * y2) :=
+  ⟨log_cobb_le_log_ces hρ hα0 hα1 hy1 hy2,
+    log_ces_le_log_arith_mean hρ hρ1 hα0 hα1 hy1 hy2⟩
 
 /-- THEOREM (CES marginal product in task 1): for `y1, y2 > 0`, `ρ ≠ 0`,
     `α ∈ (0,1)`, the CES aggregator is differentiable in its first input
@@ -608,5 +634,57 @@ theorem ces_mrs_sigma_eq {σ α y1 y2 : ℝ}
   congr 1
   rw [Real.div_rpow hy2.le hy1.le (1 / σ), Real.div_rpow hy1.le hy2.le (1 / σ), inv_div]
 
+
+
+/-- THEOREM (MRS positivity): the CES marginal rate of substitution is
+    strictly positive at interior weights and positive inputs. The scarcer
+    task always has a positive shadow value; there is no corner where the
+    MRS changes sign. -/
+theorem ces_mrs_pos {ρ α y1 y2 : ℝ}
+    (hρ : ρ ≠ 0) (hα0 : 0 < α) (hα1 : α < 1) (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    0 < deriv (fun y => cesAggregate ρ α y y2) y1
+        / deriv (fun y => cesAggregate ρ α y1 y) y2 := by
+  rw [ces_mrs_eq hρ hα0 hα1 hy1 hy2]
+  have h1α : (0 : ℝ) < 1 - α := by linarith
+  have hw : (0 : ℝ) < α / (1 - α) := div_pos hα0 h1α
+  have hpow : (0 : ℝ) < (y1 / y2) ^ (ρ - 1) :=
+    Real.rpow_pos_of_pos (div_pos hy1 hy2) _
+  exact mul_pos hw hpow
+
+/-- THEOREM (MRS at equal inputs): when both tasks are at the same level
+    `y1 = y2`, the MRS collapses to the weight ratio `α/(1-α)`, for every
+    `ρ ≠ 0`. Symmetry pins the marginal trade-off exactly at the diagonal;
+    any deviation from it is entirely the `(y1/y2)^(ρ-1)` factor. -/
+theorem ces_mrs_eq_weight_of_input_eq {ρ α y1 : ℝ}
+    (hρ : ρ ≠ 0) (hα0 : 0 < α) (hα1 : α < 1) (hy1 : 0 < y1) :
+    deriv (fun y => cesAggregate ρ α y y1) y1
+        / deriv (fun y => cesAggregate ρ α y1 y) y1
+      = α / (1 - α) := by
+  rw [ces_mrs_eq hρ hα0 hα1 hy1 hy1]
+  have h : (y1 / y1) ^ (ρ - 1) = (1 : ℝ) := by
+    rw [div_self hy1.ne', Real.one_rpow]
+  rw [h, mul_one]
+
+/-- THEOREM (MRS above weight when task 1 is scarcer): mirror of
+    `ces_mrs_lt_weight`. If task 1 is less abundant (`y1 < y2`) and `ρ < 1`,
+    the MRS is strictly above the weight ratio `α/(1-α)`: the scarce task
+    has the higher marginal product. Together with `ces_mrs_lt_weight`
+    this says the MRS crosses the weight ratio exactly at `y1 = y2`. -/
+theorem ces_mrs_gt_weight {ρ α y1 y2 : ℝ}
+    (hρ : ρ ≠ 0) (hρ1 : ρ < 1) (hα0 : 0 < α) (hα1 : α < 1)
+    (hy1 : 0 < y1) (hy2 : 0 < y2) (hlt : y1 < y2) :
+    α / (1 - α)
+      < deriv (fun y => cesAggregate ρ α y y2) y1
+        / deriv (fun y => cesAggregate ρ α y1 y) y2 := by
+  rw [ces_mrs_eq hρ hα0 hα1 hy1 hy2]
+  have hbase : y1 / y2 < 1 := by rw [div_lt_one hy2]; exact hlt
+  have hbasepos : (0 : ℝ) < y1 / y2 := div_pos hy1 hy2
+  have hexp : ρ - 1 < 0 := by linarith
+  have hpow_gt : (1 : ℝ) < (y1 / y2) ^ (ρ - 1) :=
+    Real.one_lt_rpow_of_pos_of_lt_one_of_neg hbasepos hbase hexp
+  have hwt_pos : (0 : ℝ) < α / (1 - α) := div_pos hα0 (by linarith)
+  calc α / (1 - α) = (α / (1 - α)) * 1 := (mul_one _).symm
+    _ < (α / (1 - α)) * (y1 / y2) ^ (ρ - 1) :=
+        mul_lt_mul_of_pos_left hpow_gt hwt_pos
 
 end Economy

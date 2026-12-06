@@ -71,11 +71,11 @@ CI runs both, plus the gate's own unit tests, on every push to `main` and every 
 ```text
 # audit-census:begin
 lean_files: 29
-theorem_count: 333
+theorem_count: 354
 lemma_count: 3
 other_decl_count: 141
 private_decls: 3
-public_kernel_decls: 333
+public_kernel_decls: 354
 sorry_in_code: 0
 native_decide_in_code: 0
 user_axioms: 0
