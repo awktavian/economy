@@ -19,10 +19,12 @@
   (`welfare_falls_iff_consumption_falls`) — all kernel-checked. The header
   formerly listed a "CONJECTURE (sorry)" for a Jensen-on-CES gap; that note
   was stale — the corpus has zero sorries, and the Jensen-on-CES version is
-  NOT formalized here (absent, not sorry'd).
+  now formalized in `Economy.CES` (`ces_jensen_sandwich`) and bridged to
+  welfare below (`jensen_gap_ces_welfare`).
 -/
 import Mathlib.Analysis.SpecialFunctions.Log.Basic
 import Mathlib.Tactic
+import Economy.CES
 
 namespace Economy
 
@@ -124,6 +126,55 @@ theorem welfare_falls_of_gdp_rise_iff {Y Y' lam lam' : ℝ}
     (_hgdp : Y < Y') :
     welfareDelta (lam * Y) (lam' * Y') < 0 ↔ lam' * Y' < lam * Y := by
   exact welfare_falls_iff_consumption_falls hY hY' hlam hlamp
+
+
+/-- THEOREM (CES × Welfare bridge): under homogeneous CES scaling of both
+task inputs by `sc > 0` with an unchanged labor share, log welfare rises by
+exactly `log sc`. Composes `cesAggregate_homogeneous` with `welfare_gdp_gap`:
+productivity scaling passes through to welfare one-for-one in logs when the
+labor share does not move. -/
+theorem ces_scaling_welfare_eq_log {ρ α y1 y2 lam sc : ℝ}
+    (hρ : ρ ≠ 0) (hy1 : 0 ≤ y1) (hy2 : 0 ≤ y2)
+    (hα0 : 0 ≤ α) (hα1 : α ≤ 1)
+    (hlam : 0 < lam) (hsc : 0 < sc)
+    (hY : 0 < cesAggregate ρ α y1 y2) :
+    welfareDelta (lam * cesAggregate ρ α y1 y2)
+      (lam * cesAggregate ρ α (sc * y1) (sc * y2)) = Real.log sc := by
+  rw [cesAggregate_homogeneous hρ hy1 hy2 hα0 hα1 hsc]
+  rw [welfare_gdp_gap hY (mul_pos hsc hY) hlam hlam]
+  have hscY : Real.log (sc * cesAggregate ρ α y1 y2)
+      = Real.log sc + Real.log (cesAggregate ρ α y1 y2) :=
+    Real.log_mul (ne_of_gt hsc) (ne_of_gt hY)
+  rw [hscY]; ring
+
+
+
+/-- THEOREM (Jensen gap on CES welfare): for `ρ > 0`, the log welfare gain
+    from the CES aggregate over the Cobb-Douglas baseline is exactly the
+    Jensen gap `log CES - (α·log y1 + (1-α)·log y2)`, and it is
+    nonnegative. Economically: CES aggregation with `ρ > 0` (substitutes)
+    yields weakly higher log output than Cobb-Douglas at the same inputs,
+    so a representative consumer with log utility cannot lose from the
+    CES form of aggregation at fixed inputs. -/
+theorem jensen_gap_ces_welfare {ρ α y1 y2 : ℝ}
+    (hρ : 0 < ρ) (hα0 : 0 ≤ α) (hα1 : α ≤ 1) (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    0 ≤ Real.log (cesAggregate ρ α y1 y2)
+        - (α * Real.log y1 + (1 - α) * Real.log y2) := by
+  have h := log_cobb_le_log_ces hρ hα0 hα1 hy1 hy2
+  linarith
+
+/-- THEOREM (expected log welfare ≤ log expected CES output): the two-point
+    Jensen statement for log welfare. If consumption is `y1` with weight
+    `α` and `y2` with weight `1-α`, expected log welfare
+    `α·log y1 + (1-α)·log y2` is at most log of the arithmetic-mean
+    consumption, with equality only when `y1 = y2`. This is the welfare
+    face of `log_weighted_le_log_weighted_add`, and it bounds the CES
+    case above by `ces_le_arith_mean` (Jensen sandwich). -/
+theorem welfare_jensen_log {α y1 y2 : ℝ}
+    (hα0 : 0 ≤ α) (hα1 : α ≤ 1) (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    α * Real.log y1 + (1 - α) * Real.log y2
+      ≤ Real.log (α * y1 + (1 - α) * y2) :=
+  log_weighted_le_log_weighted_add hα0 hα1 hy1 hy2
 
 
 end Economy

@@ -18,14 +18,17 @@
   TIER: THEOREM for every result in this file, including the σ → 1
   Cobb-Douglas limit (`ces_to_cobb_douglas_limit`, kernel-checked ε-δ proof;
   formerly listed here as a CONJECTURE — that header note was stale). The
-  marginal-rate-of-substitution identity is NOT formalized in this file
-  (no sorry exists; it is simply absent).
+  marginal-rate-of-substitution identity and the Jensen-on-CES sandwich
+  (Cobb-Douglas ≤ CES ≤ arithmetic mean for `0 < ρ ≤ 1`) are both formalized
+  below (`ces_mrs_eq`, `log_cobb_le_log_ces`, `ces_le_arith_mean`).
 -/
 import Mathlib.Analysis.SpecialFunctions.Pow.Real
 import Mathlib.Analysis.SpecialFunctions.Pow.Deriv
 import Mathlib.Analysis.SpecialFunctions.Pow.Asymptotics
 import Mathlib.Analysis.SpecialFunctions.Pow.Continuity
 import Mathlib.Analysis.SpecialFunctions.Log.Deriv
+import Mathlib.Analysis.Convex.SpecificFunctions.Basic
+import Mathlib.Analysis.Convex.SpecificFunctions.Pow
 import Mathlib.Tactic
 
 namespace Economy
@@ -343,5 +346,267 @@ theorem ces_sigma_lt_one_capital_ceiling_tendsto {σ α y2 : ℝ}
     Filter.Tendsto (fun y1 => cesAggregate (sigmaToRho σ) α y1 y2) Filter.atTop
       (nhds ((1 - α) ^ (1 / sigmaToRho σ) * y2)) :=
   ces_capital_output_ceiling_tendsto ((sigmaToRho_neg_iff hσ0).mpr hσ1) hα0 hα1 hy2
+
+
+
+/-! ### Jensen-on-CES sandwich
+
+  The Jensen-on-CES gap is the two-sided bound obtained by applying Jensen
+  to the two concave ingredients of the CES aggregator: `log` (concave on
+  `(0,∞)`, giving Cobb-Douglas ≤ CES for `ρ > 0`) and `x ↦ x^ρ` (concave on
+  `[0,∞)` for `ρ ∈ [0,1]`, giving CES ≤ arithmetic mean). Together:
+  Cobb-Douglas ≤ CES_ρ ≤ arithmetic mean for `0 < ρ ≤ 1`.
+-/
+
+/-- THEOREM (Jensen for `log`, two points): the weighted geometric mean is
+    at most the weighted arithmetic mean. This is Jensen applied to the
+    strictly concave `Real.log` on `(0,∞)` (`strictConcaveOn_log_Ioi`),
+    in the two-point form used throughout this section. -/
+theorem log_weighted_le_log_weighted_add {α y1 y2 : ℝ}
+    (hα0 : 0 ≤ α) (hα1 : α ≤ 1) (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    α * Real.log y1 + (1 - α) * Real.log y2
+      ≤ Real.log (α * y1 + (1 - α) * y2) := by
+  have h1α : 0 ≤ 1 - α := by linarith
+  have hsum : α + (1 - α) = (1 : ℝ) := by ring
+  have h := (StrictConcaveOn.concaveOn strictConcaveOn_log_Ioi).2
+    (Set.mem_Ioi.mpr hy1) (Set.mem_Ioi.mpr hy2) hα0 h1α hsum
+  simp only [smul_eq_mul] at h
+  exact h
+
+/-- THEOREM (Jensen-on-CES, lower bound): for `ρ > 0` the CES aggregate is
+    at least the Cobb-Douglas (geometric) aggregate with the same weights,
+    i.e. `log` of the CES aggregate dominates the weighted log mean.
+    Proof: Jensen for `log` applied to the inner CES sum
+    `α·y1^ρ + (1-α)·y2^ρ`, then divide by `ρ > 0`. -/
+theorem log_cobb_le_log_ces {ρ α y1 y2 : ℝ}
+    (hρ : 0 < ρ) (hα0 : 0 ≤ α) (hα1 : α ≤ 1) (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    α * Real.log y1 + (1 - α) * Real.log y2
+      ≤ Real.log (cesAggregate ρ α y1 y2) := by
+  have hSpos : 0 < α * y1 ^ ρ + (1 - α) * y2 ^ ρ := by
+    have h1 : 0 < y1 ^ ρ := Real.rpow_pos_of_pos hy1 _
+    have h2 : 0 < y2 ^ ρ := Real.rpow_pos_of_pos hy2 _
+    rcases eq_or_lt_of_le hα1 with hαeq | hαlt
+    · rw [hαeq]
+      have h : (1 : ℝ) * y1 ^ ρ + (1 - 1) * y2 ^ ρ = y1 ^ ρ := by ring
+      rw [h]; exact h1
+    · rcases eq_or_lt_of_le hα0 with hα0' | hαpos
+      · rw [← hα0']; simp; exact h2
+      · have h1α : 0 < 1 - α := by linarith
+        positivity
+  have hjensen := log_weighted_le_log_weighted_add hα0 hα1
+    (Real.rpow_pos_of_pos hy1 ρ) (Real.rpow_pos_of_pos hy2 ρ)
+  have hlog1 : Real.log (y1 ^ ρ) = ρ * Real.log y1 := Real.log_rpow hy1 ρ
+  have hlog2 : Real.log (y2 ^ ρ) = ρ * Real.log y2 := Real.log_rpow hy2 ρ
+  rw [hlog1, hlog2] at hjensen
+  have hlogces : Real.log (cesAggregate ρ α y1 y2)
+      = (1 / ρ) * Real.log (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) := by
+    unfold cesAggregate
+    rw [Real.log_rpow hSpos]
+  rw [hlogces]
+  have hrew : α * Real.log y1 + (1 - α) * Real.log y2
+      = (1 / ρ) * (α * (ρ * Real.log y1) + (1 - α) * (ρ * Real.log y2)) := by
+    field_simp
+  rw [hrew]
+  exact mul_le_mul_of_nonneg_left hjensen (by positivity)
+
+/-- THEOREM (Jensen-on-CES, upper bound): for `0 < ρ ≤ 1` the CES aggregate
+    is at most the weighted arithmetic mean. Proof: Jensen for the concave
+    power `x ↦ x^ρ` (`Real.concaveOn_rpow`) gives
+    `α·y1^ρ + (1-α)·y2^ρ ≤ (α·y1 + (1-α)·y2)^ρ`; raising both sides to
+    the positive power `1/ρ` yields the claim. At `ρ = 1` this is equality. -/
+theorem ces_le_arith_mean {ρ α y1 y2 : ℝ}
+    (hρ : 0 < ρ) (hρ1 : ρ ≤ 1) (hα0 : 0 ≤ α) (hα1 : α ≤ 1)
+    (hy1 : 0 ≤ y1) (hy2 : 0 ≤ y2) :
+    cesAggregate ρ α y1 y2 ≤ α * y1 + (1 - α) * y2 := by
+  have h1α : 0 ≤ 1 - α := by linarith
+  have hsum : α + (1 - α) = (1 : ℝ) := by ring
+  have hA : 0 ≤ α * y1 + (1 - α) * y2 := by positivity
+  have hSnn : 0 ≤ α * y1 ^ ρ + (1 - α) * y2 ^ ρ :=
+    ces_inner_nonneg hy1 hy2 hα0 hα1
+  have hjensen := (Real.concaveOn_rpow hρ.le hρ1).2
+    (Set.mem_Ici.mpr hy1) (Set.mem_Ici.mpr hy2) hα0 h1α hsum
+  simp only [smul_eq_mul] at hjensen
+  unfold cesAggregate
+  have hle : (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ)
+      ≤ ((α * y1 + (1 - α) * y2) ^ ρ) ^ (1 / ρ) :=
+    Real.rpow_le_rpow hSnn hjensen (by positivity)
+  have houter : ((α * y1 + (1 - α) * y2) ^ ρ) ^ (1 / ρ)
+      = α * y1 + (1 - α) * y2 := by
+    rw [← Real.rpow_mul hA]
+    have hmul : ρ * (1 / ρ) = 1 := by field_simp
+    rw [hmul, Real.rpow_one]
+  rw [houter] at hle
+  exact hle
+
+/-- THEOREM (Jensen-on-CES sandwich): for `0 < ρ ≤ 1`, Cobb-Douglas ≤ CES ≤
+    arithmetic mean with the same weights. This is the discharged form of
+    the former Jensen-on-CES conjecture: the Jensen gap
+    `log CES - (α·log y1 + (1-α)·log y2) ≥ 0` and
+    `arithmetic mean - CES ≥ 0` are both proved, so the gap is pinned
+    between the geometric and arithmetic means. -/
+theorem ces_jensen_sandwich {ρ α y1 y2 : ℝ}
+    (hρ : 0 < ρ) (hρ1 : ρ ≤ 1) (hα0 : 0 ≤ α) (hα1 : α ≤ 1)
+    (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    α * Real.log y1 + (1 - α) * Real.log y2 ≤ Real.log (cesAggregate ρ α y1 y2)
+      ∧ Real.log (cesAggregate ρ α y1 y2) ≤ Real.log (α * y1 + (1 - α) * y2) := by
+  refine ⟨log_cobb_le_log_ces hρ hα0 hα1 hy1 hy2, ?_⟩
+  have hcespos : 0 < cesAggregate ρ α y1 y2 := by
+    unfold cesAggregate
+    apply Real.rpow_pos_of_pos _ _
+    rcases eq_or_lt_of_le hα1 with hαeq | hαlt
+    · rw [hαeq]
+      have h : (1 : ℝ) * y1 ^ ρ + (1 - 1) * y2 ^ ρ = y1 ^ ρ := by ring
+      rw [h]; exact Real.rpow_pos_of_pos hy1 _
+    · rcases eq_or_lt_of_le hα0 with hα0' | hαpos
+      · rw [← hα0']; simp; exact Real.rpow_pos_of_pos hy2 _
+      · positivity
+  exact Real.log_le_log hcespos (ces_le_arith_mean hρ hρ1 hα0 hα1 hy1.le hy2.le)
+
+/-- THEOREM (CES marginal product in task 1): for `y1, y2 > 0`, `ρ ≠ 0`,
+    `α ∈ (0,1)`, the CES aggregator is differentiable in its first input
+    with derivative `α · S^(1/ρ - 1) · y1^(ρ-1)`, where
+    `S = α·y1^ρ + (1-α)·y2^ρ` is the inner CES sum. The factor
+    `S^(1/ρ-1) = (cesAggregate)^(1-ρ)` is common to both marginals. -/
+theorem hasDerivAt_ces_y1 {ρ α y1 y2 : ℝ}
+    (hρ : ρ ≠ 0) (hα0 : 0 < α) (hα1 : α < 1) (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    HasDerivAt (fun y => cesAggregate ρ α y y2)
+      (α * (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ - 1) * y1 ^ (ρ - 1)) y1 := by
+  have hSpos : 0 < α * y1 ^ ρ + (1 - α) * y2 ^ ρ := by
+    have h1 : 0 < y1 ^ ρ := Real.rpow_pos_of_pos hy1 _
+    have h2 : 0 < y2 ^ ρ := Real.rpow_pos_of_pos hy2 _
+    have h1α : 0 < 1 - α := by linarith
+    positivity
+  have hpow : HasDerivAt (fun y : ℝ => y ^ ρ) (ρ * y1 ^ (ρ - 1)) y1 :=
+    Real.hasDerivAt_rpow_const (Or.inl hy1.ne')
+  have hinner : HasDerivAt (fun y : ℝ => α * y ^ ρ + (1 - α) * y2 ^ ρ)
+      (α * (ρ * y1 ^ (ρ - 1))) y1 := by
+    have h := (hpow.const_mul α).add (hasDerivAt_const y1 ((1 - α) * y2 ^ ρ))
+    convert h using 1 <;> ring
+  have houter := hinner.rpow_const (p := 1 / ρ) (Or.inl hSpos.ne')
+  have hval : α * (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ - 1) * y1 ^ (ρ - 1)
+      = α * (ρ * y1 ^ (ρ - 1)) * (1 / ρ)
+        * (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ - 1) := by
+    have hρinv : ρ * (1 / ρ) = 1 := by field_simp
+    have hrw : α * (ρ * y1 ^ (ρ - 1)) * (1 / ρ)
+        * (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ - 1)
+        = (α * (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ - 1) * y1 ^ (ρ - 1))
+          * (ρ * (1 / ρ)) := by ring
+    rw [hρinv, mul_one] at hrw
+    exact hrw.symm
+  rw [show (fun y => cesAggregate ρ α y y2)
+      = (fun y => (α * y ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ)) from rfl, hval]
+  exact houter
+
+/-- THEOREM (CES marginal product in task 2): symmetric to
+    `hasDerivAt_ces_y1` in the second input. -/
+theorem hasDerivAt_ces_y2 {ρ α y1 y2 : ℝ}
+    (hρ : ρ ≠ 0) (hα0 : 0 < α) (hα1 : α < 1) (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    HasDerivAt (fun y => cesAggregate ρ α y1 y)
+      ((1 - α) * (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ - 1) * y2 ^ (ρ - 1)) y2 := by
+  have hSpos : 0 < α * y1 ^ ρ + (1 - α) * y2 ^ ρ := by
+    have h1 : 0 < y1 ^ ρ := Real.rpow_pos_of_pos hy1 _
+    have h2 : 0 < y2 ^ ρ := Real.rpow_pos_of_pos hy2 _
+    have h1α : 0 < 1 - α := by linarith
+    positivity
+  have hpow : HasDerivAt (fun y : ℝ => y ^ ρ) (ρ * y2 ^ (ρ - 1)) y2 :=
+    Real.hasDerivAt_rpow_const (Or.inl hy2.ne')
+  have hinner : HasDerivAt (fun y : ℝ => α * y1 ^ ρ + (1 - α) * y ^ ρ)
+      ((1 - α) * (ρ * y2 ^ (ρ - 1))) y2 := by
+    have h := (hasDerivAt_const y2 (α * y1 ^ ρ)).add (hpow.const_mul (1 - α))
+    convert h using 1 <;> ring
+  have houter := hinner.rpow_const (p := 1 / ρ) (Or.inl hSpos.ne')
+  have hval : (1 - α) * (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ - 1) * y2 ^ (ρ - 1)
+      = (1 - α) * (ρ * y2 ^ (ρ - 1)) * (1 / ρ)
+        * (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ - 1) := by
+    have hρinv : ρ * (1 / ρ) = 1 := by field_simp
+    have hrw : (1 - α) * (ρ * y2 ^ (ρ - 1)) * (1 / ρ)
+        * (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ - 1)
+        = ((1 - α) * (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ - 1) * y2 ^ (ρ - 1))
+          * (ρ * (1 / ρ)) := by ring
+    rw [hρinv, mul_one] at hrw
+    exact hrw.symm
+  rw [show (fun y => cesAggregate ρ α y1 y)
+      = (fun y => (α * y1 ^ ρ + (1 - α) * y ^ ρ) ^ (1 / ρ)) from rfl, hval]
+  exact houter
+
+/-- THEOREM (MRS identity for CES, formerly absent): the marginal rate of
+    substitution — the ratio of the two marginal products — is
+      MRS = MU₁ / MU₂ = (α / (1-α)) · (y1 / y2)^(ρ-1).
+    The common factor `S^(1/ρ-1)` (the scale term) cancels, leaving only
+    the weight ratio and the input ratio raised to `ρ - 1 = -1/σ`.
+    In σ-form: MRS = (α/(1-α)) · (y2/y1)^(1/σ), decreasing in the
+    relative abundance of task 1 exactly when `σ > 0` gives `ρ - 1 < 0`. -/
+theorem ces_mrs_eq {ρ α y1 y2 : ℝ}
+    (hρ : ρ ≠ 0) (hα0 : 0 < α) (hα1 : α < 1) (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    deriv (fun y => cesAggregate ρ α y y2) y1
+        / deriv (fun y => cesAggregate ρ α y1 y) y2
+      = (α / (1 - α)) * (y1 / y2) ^ (ρ - 1) := by
+  rw [(hasDerivAt_ces_y1 hρ hα0 hα1 hy1 hy2).deriv,
+      (hasDerivAt_ces_y2 hρ hα0 hα1 hy1 hy2).deriv]
+  have hSpos : 0 < α * y1 ^ ρ + (1 - α) * y2 ^ ρ := by
+    have h1 : 0 < y1 ^ ρ := Real.rpow_pos_of_pos hy1 _
+    have h2 : 0 < y2 ^ ρ := Real.rpow_pos_of_pos hy2 _
+    have h1α : 0 < 1 - α := by linarith
+    positivity
+  have hSpow_pos : 0 < (α * y1 ^ ρ + (1 - α) * y2 ^ ρ) ^ (1 / ρ - 1) :=
+    Real.rpow_pos_of_pos hSpos _
+  have hy1pow_pos : 0 < y1 ^ (ρ - 1) := Real.rpow_pos_of_pos hy1 _
+  have hy2pow_pos : 0 < y2 ^ (ρ - 1) := Real.rpow_pos_of_pos hy2 _
+  have h1α : (1 - α) ≠ 0 := by linarith
+  have hdiv : (y1 / y2) ^ (ρ - 1) = y1 ^ (ρ - 1) / y2 ^ (ρ - 1) :=
+    Real.div_rpow hy1.le hy2.le (ρ - 1)
+  rw [hdiv]
+  field_simp
+
+
+
+/-- THEOREM (diminishing MRS for CES): if task 1 is more abundant than
+    task 2 (`y2 < y1`) and `ρ < 1` (always true for `ρ = (σ-1)/σ`, `σ > 0`),
+    then the MRS is strictly below the weight ratio `α/(1-α)`: the
+    abundant task has the lower marginal product. This is diminishing
+    marginal rate of substitution, the convexity-of-indifference-curves
+    content of CES with `σ < ∞`. -/
+theorem ces_mrs_lt_weight {ρ α y1 y2 : ℝ}
+    (hρ : ρ ≠ 0) (hρ1 : ρ < 1) (hα0 : 0 < α) (hα1 : α < 1)
+    (hy1 : 0 < y1) (hy2 : 0 < y2) (hlt : y2 < y1) :
+    deriv (fun y => cesAggregate ρ α y y2) y1
+        / deriv (fun y => cesAggregate ρ α y1 y) y2
+      < α / (1 - α) := by
+  rw [ces_mrs_eq hρ hα0 hα1 hy1 hy2]
+  have hbase : (1 : ℝ) < y1 / y2 := by
+    rw [one_lt_div hy2]; exact hlt
+  have hexp : ρ - 1 < 0 := by linarith
+  have hpow_lt : (y1 / y2) ^ (ρ - 1) < 1 := Real.rpow_lt_one_of_one_lt_of_neg hbase hexp
+  have hwt_pos : (0 : ℝ) < α / (1 - α) := by positivity
+  have hpow_pos : (0 : ℝ) < (y1 / y2) ^ (ρ - 1) := Real.rpow_pos_of_pos (by positivity) _
+  calc (α / (1 - α)) * (y1 / y2) ^ (ρ - 1)
+      < (α / (1 - α)) * 1 := mul_lt_mul_of_pos_left hpow_lt hwt_pos
+    _ = α / (1 - α) := mul_one _
+
+
+
+/-- THEOREM (MRS in σ-form): with `ρ = sigmaToRho σ`, `σ > 0`, `σ ≠ 1`,
+    the MRS identity reads `MRS = (α/(1-α)) · (y2/y1)^(1/σ)`. This is the
+    textbook CES marginal rate of substitution: the exponent `1/σ` is the
+    inverse elasticity of substitution. Proof: `ρ - 1 = -1/σ`, and
+    `(y1/y2)^(-1/σ) = (y2/y1)^(1/σ)` via `Real.rpow_neg` and `Real.div_rpow`. -/
+theorem ces_mrs_sigma_eq {σ α y1 y2 : ℝ}
+    (hσ : 0 < σ) (hσ1 : σ ≠ 1) (hα0 : 0 < α) (hα1 : α < 1) (hy1 : 0 < y1) (hy2 : 0 < y2) :
+    deriv (fun y => cesAggregate (sigmaToRho σ) α y y2) y1
+        / deriv (fun y => cesAggregate (sigmaToRho σ) α y1 y) y2
+      = (α / (1 - α)) * (y2 / y1) ^ (1 / σ) := by
+  have hρ : sigmaToRho σ ≠ 0 := by
+    unfold sigmaToRho
+    exact div_ne_zero (by
+      intro h; apply hσ1; linarith [sub_eq_zero.mp h]) hσ.ne'
+  rw [ces_mrs_eq hρ hα0 hα1 hy1 hy2]
+  have hexp : sigmaToRho σ - 1 = -(1 / σ) := by
+    unfold sigmaToRho; field_simp; ring
+  rw [hexp]
+  have hnn : (0 : ℝ) ≤ y1 / y2 := by positivity
+  rw [Real.rpow_neg hnn]
+  congr 1
+  rw [Real.div_rpow hy2.le hy1.le (1 / σ), Real.div_rpow hy1.le hy2.le (1 / σ), inv_div]
+
 
 end Economy
