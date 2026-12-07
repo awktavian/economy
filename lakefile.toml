@@ -5,7 +5,7 @@ defaultTargets = ["Economy"]
 [[require]]
 name = "mathlib"
 scope = "leanprover-community"
-version = "git#v4.35.0"
+version = "git#56a005855ea17e0b0958f73ec801ae140b0a1679"
 
 [[lean_lib]]
 name = "Economy"
