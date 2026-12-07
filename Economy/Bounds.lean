@@ -49,6 +49,48 @@ theorem litBox_upper (p : TFPParams) (h : LitBox p) : deltaTFP p ≤ 12 / 100 :=
     linarith
   linarith [hmul, show (40 : ℝ) / 100 * (30 / 100) = 12 / 100 from by norm_num]
 
+/-- Intermediate product bound behind `litBox_upper`: the frictionless
+    product `exposure * costSavings` is at most `12/100` in the box. -/
+theorem litBox_product_upper (p : TFPParams) (h : LitBox p) :
+    p.exposure * p.costSavings ≤ 12 / 100 := by
+  have hx_le : p.exposure ≤ 40 / 100 := h.exp_hi
+  have hc_le : p.costSavings ≤ 30 / 100 := h.cost_hi
+  have hx_nn : 0 ≤ p.exposure := p.exposure_nonneg
+  have h1 : p.exposure * p.costSavings ≤ p.exposure * (30 / 100) :=
+    mul_le_mul_of_nonneg_left hc_le hx_nn
+  have h2 : p.exposure * (30 / 100) ≤ (40 / 100) * (30 / 100) :=
+    mul_le_mul_of_nonneg_right hx_le (by norm_num)
+  have h3 : (40 : ℝ) / 100 * (30 / 100) = 12 / 100 := by norm_num
+  linarith
+
+/-- Sharpening of `litBox_upper` by the friction factor: friction scales the
+    whole `12/100` ceiling, so the bound is strictly stronger whenever
+    `friction > 0` (and equal at `friction = 0`). -/
+theorem litBox_upper_friction (p : TFPParams) (h : LitBox p) :
+    deltaTFP p ≤ (12 / 100) * (1 - p.friction) := by
+  have hprod := litBox_product_upper p h
+  have hnn : 0 ≤ 1 - p.friction := by linarith [p.fric_le_one]
+  unfold deltaTFP
+  exact mul_le_mul_of_nonneg_right hprod hnn
+
+/-- Strict sharpening: with positive friction the `12/100` ceiling cannot
+    be attained inside the box. -/
+theorem litBox_upper_strict_of_fric_pos (p : TFPParams) (h : LitBox p)
+    (hf : 0 < p.friction) : deltaTFP p < 12 / 100 := by
+  have h1 := litBox_upper_friction p h
+  have h2 : (12 : ℝ) / 100 * (1 - p.friction) < 12 / 100 := by
+    have hlt : (12 : ℝ) / 100 * (1 - p.friction) < (12 / 100) * 1 :=
+      mul_lt_mul_of_pos_left (by linarith) (by norm_num)
+    linarith
+  linarith
+
+/-- Sharpest conjunction supplied by the `litBox_upper` argument:
+    the original ceiling, the friction-scaled ceiling, and non-negativity. -/
+theorem litBox_upper_conj (p : TFPParams) (h : LitBox p) :
+    deltaTFP p ≤ 12 / 100 ∧ deltaTFP p ≤ (12 / 100) * (1 - p.friction)
+      ∧ 0 ≤ deltaTFP p :=
+  ⟨litBox_upper p h, litBox_upper_friction p h, deltaTFP_nonneg p⟩
+
 /-- THEOREM (frictionless lower envelope): for LitBox parameters with
     arbitrary friction bounded above by some `f_max < 1`, the ΔTFP is
     at least `(15/100)·(5/100)·(1 - f_max) = 75/10000 · (1 - f_max)`.
@@ -141,3 +183,9 @@ theorem litBoxGoldman_upper : deltaTFP Economy.tfpGoldmanCorner ≤ 12 / 100 :=
   litBox_upper _ litBox_tfpGoldmanCorner
 
 end Economy
+
+#print axioms Economy.litBox_upper
+#print axioms Economy.litBox_product_upper
+#print axioms Economy.litBox_upper_friction
+#print axioms Economy.litBox_upper_strict_of_fric_pos
+#print axioms Economy.litBox_upper_conj
