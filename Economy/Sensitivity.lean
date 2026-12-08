@@ -30,6 +30,60 @@ theorem deltaTFP_mono_costSavings {p q : TFPParams}
   have hef : 0 ≤ q.exposure * (1 - q.friction) := mul_nonneg he h1f
   nlinarith
 
+/-- THEOREM: GDP delta is monotone in cost savings (all else equal).
+    The GDP-level lift of deltaTFP_mono_costSavings above: a bigger
+    average cost reduction on exposed tasks cannot lower the first-order
+    GDP change when exposure, friction, labor flows and labor share are
+    held fixed. GDP had gdpDelta_mono_exposure and
+    gdpDelta_mono_reinstatement but no cost-savings edge. -/
+theorem gdpDelta_mono_costSavings {g h : GDPParams}
+    (h_same_exp : g.tfp.exposure = h.tfp.exposure)
+    (h_same_fric : g.tfp.friction = h.tfp.friction)
+    (h_cost : g.tfp.costSavings ≤ h.tfp.costSavings)
+    (h_same_labor : g.labor = h.labor)
+    (h_same_ls : g.laborShare = h.laborShare) :
+    gdpDelta g ≤ gdpDelta h := by
+  unfold gdpDelta
+  have hT : deltaTFP g.tfp ≤ deltaTFP h.tfp :=
+    deltaTFP_mono_costSavings h_same_exp h_same_fric h_cost
+  rw [h_same_labor, h_same_ls]
+  linarith
+
+/-- THEOREM: GDP delta is antitone in friction (all else equal).
+    The GDP-level lift of Productivity.deltaTFP_antitone_friction:
+    more implementation friction cannot raise the first-order GDP change
+    when exposure, cost savings, labor flows and labor share are fixed. -/
+theorem gdpDelta_antitone_friction {g h : GDPParams}
+    (h_same_exp : g.tfp.exposure = h.tfp.exposure)
+    (h_same_cost : g.tfp.costSavings = h.tfp.costSavings)
+    (h_fric : g.tfp.friction ≤ h.tfp.friction)
+    (h_same_labor : g.labor = h.labor)
+    (h_same_ls : g.laborShare = h.laborShare) :
+    gdpDelta h ≤ gdpDelta g := by
+  unfold gdpDelta
+  have hT : deltaTFP h.tfp ≤ deltaTFP g.tfp :=
+    deltaTFP_antitone_friction h_same_exp h_same_cost h_fric
+  rw [h_same_labor, h_same_ls]
+  linarith
+
+/-- THEOREM: GDP delta is antitone in displacement (all else equal).
+    The GDP-level lift of LaborMarket.employmentDelta_antitone_disp:
+    more displacement cannot raise the first-order GDP change when the
+    TFP block, reinstatement and labor share are held fixed. GDP had
+    gdpDelta_mono_reinstatement but no displacement edge. -/
+theorem gdpDelta_antitone_displacement {g h : GDPParams}
+    (h_same_tfp : g.tfp = h.tfp)
+    (h_rein : g.labor.reinstatement = h.labor.reinstatement)
+    (h_disp : g.labor.displacement ≤ h.labor.displacement)
+    (h_same_ls : g.laborShare = h.laborShare) :
+    gdpDelta h ≤ gdpDelta g := by
+  unfold gdpDelta
+  have hE : employmentDelta h.labor ≤ employmentDelta g.labor :=
+    employmentDelta_antitone_disp h_rein h_disp
+  have hls : 0 ≤ h.laborShare := h.ls_nonneg
+  rw [h_same_tfp, h_same_ls]
+  nlinarith [hE, hls]
+
 /-- THEOREM: the TFP gain is bounded above by 1 (100%). Hard ceiling. -/
 theorem deltaTFP_le_one (p : TFPParams) : deltaTFP p ≤ 1 := by
   have hbound : deltaTFP p ≤ p.exposure * p.costSavings := tfp_bound p
