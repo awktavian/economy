@@ -84,6 +84,38 @@ theorem gdpDelta_antitone_displacement {g h : GDPParams}
   rw [h_same_tfp, h_same_ls]
   nlinarith [hE, hls]
 
+/-- THEOREM: GDP delta is monotone in labor share when the employment
+    block is non-negative (all else equal). A larger labor share
+    amplifies a non-negative net employment change, so it cannot lower
+    the first-order GDP change when the TFP block and labor flows are
+    held fixed. -/
+theorem gdpDelta_mono_laborShare {g h : GDPParams}
+    (h_same_tfp : g.tfp = h.tfp)
+    (h_same_labor : g.labor = h.labor)
+    (h_ls : g.laborShare ≤ h.laborShare)
+    (h_emp : 0 ≤ employmentDelta g.labor) :
+    gdpDelta g ≤ gdpDelta h := by
+  unfold gdpDelta
+  have h_emp' : 0 ≤ employmentDelta h.labor := by rwa [← h_same_labor]
+  rw [h_same_tfp, h_same_labor]
+  nlinarith [mul_le_mul_of_nonneg_right h_ls h_emp']
+
+/-- THEOREM: GDP delta is antitone in labor share when the employment
+    block is non-positive (all else equal). A larger labor share
+    amplifies a net employment decline, so more labor share cannot
+    raise the first-order GDP change when the TFP block and labor
+    flows are held fixed. -/
+theorem gdpDelta_antitone_laborShare {g h : GDPParams}
+    (h_same_tfp : g.tfp = h.tfp)
+    (h_same_labor : g.labor = h.labor)
+    (h_ls : g.laborShare ≤ h.laborShare)
+    (h_emp : employmentDelta g.labor ≤ 0) :
+    gdpDelta h ≤ gdpDelta g := by
+  unfold gdpDelta
+  have h_emp' : employmentDelta h.labor ≤ 0 := by rwa [← h_same_labor]
+  rw [h_same_tfp, h_same_labor]
+  nlinarith [mul_le_mul_of_nonpos_right h_ls h_emp']
+
 /-- THEOREM: the TFP gain is bounded above by 1 (100%). Hard ceiling. -/
 theorem deltaTFP_le_one (p : TFPParams) : deltaTFP p ≤ 1 := by
   have hbound : deltaTFP p ≤ p.exposure * p.costSavings := tfp_bound p
